@@ -3,7 +3,7 @@ import torch.nn as nn
 
 
 class LatentStyleDiscriminator(nn.Module):
-    """Multi-head discriminator for generated policy latents."""
+    """Shared latent backbone with one binary real/fake head per style."""
 
     def __init__(self, latent_dim, num_style_labels, hidden_dim=256):
         super().__init__()
@@ -40,14 +40,15 @@ class LatentStyleDiscriminator(nn.Module):
 
 
 class MotionStyleDiscriminator(nn.Module):
-    """Discrete-style conditional, multi-head sequence discriminator.
+    """Shared motion encoder with independent realism and style heads.
 
     Inputs are expected as batched sequences:
       motion_sequence: (B, T, motion_dim)
 
-    The final head emits one real/fake logit per style category. ``style_label``
-    selects the relevant head for each sequence, matching the category-specific
-    discriminator used by the original style-transfer model.
+    ``realism_head`` distinguishes reference motion from simulated rollout.
+    ``style_head`` classifies the discrete style of real reference motion.  The
+    separation prevents the easier real/fake task from satisfying the style
+    objective by assigning the same sign to every category head.
     """
 
     def __init__(
@@ -85,14 +86,19 @@ class MotionStyleDiscriminator(nn.Module):
             batch_first=True,
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
+        self.output_norm = nn.LayerNorm(hidden_dim)
+        self.realism_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LeakyReLU(0.2),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.style_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.LeakyReLU(0.2),
             nn.Linear(hidden_dim, self.num_style_labels),
         )
 
-    def forward_all_logits(self, motion_sequence, padding_mask=None):
+    def encode(self, motion_sequence, padding_mask=None):
         batch_size, sequence_length, _ = motion_sequence.shape
         tokens = [self.cls_token.expand(batch_size, -1, -1)]
         tokens.append(self.motion_proj(motion_sequence))
@@ -110,10 +116,34 @@ class MotionStyleDiscriminator(nn.Module):
             padding_mask = torch.cat([prefix_mask, padding_mask.bool()], dim=1)
 
         encoded = self.encoder(x, src_key_padding_mask=padding_mask)
-        return self.head(encoded[:, 0])
+        return self.output_norm(encoded[:, 0])
+
+    def forward_heads(self, motion_sequence, padding_mask=None):
+        encoded = self.encode(motion_sequence, padding_mask=padding_mask)
+        realism_logits = self.realism_head(encoded).squeeze(-1)
+        style_logits = self.style_head(encoded)
+        return realism_logits, style_logits
+
+    def forward_realism_logits(self, motion_sequence, padding_mask=None):
+        return self.forward_heads(
+            motion_sequence, padding_mask=padding_mask
+        )[0]
+
+    def forward_style_logits(self, motion_sequence, padding_mask=None):
+        return self.forward_heads(
+            motion_sequence, padding_mask=padding_mask
+        )[1]
+
+    def forward_all_logits(self, motion_sequence, padding_mask=None):
+        """Backward-compatible alias for the categorical style logits."""
+        return self.forward_style_logits(
+            motion_sequence, padding_mask=padding_mask
+        )
 
     def forward(self, motion_sequence, style_label, padding_mask=None):
-        all_logits = self.forward_all_logits(motion_sequence, padding_mask=padding_mask)
+        all_logits = self.forward_style_logits(
+            motion_sequence, padding_mask=padding_mask
+        )
         batch_size = motion_sequence.shape[0]
         style_label = style_label.long().reshape(-1)
         if style_label.shape[0] != batch_size:
