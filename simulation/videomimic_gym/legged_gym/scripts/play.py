@@ -28,7 +28,7 @@ class PlayManager:
 
 
         # Set some additional config flags
-        args.use_wandb = False
+        args.no_use_swanlab = True
         self.train_cfg.runner.resume = True
 
         # Initialize PPO runner and policy

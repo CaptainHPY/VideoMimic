@@ -39,6 +39,7 @@ import torch
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, ActorCriticRecurrent
 from rsl_rl.env import VecEnv
+from rsl_rl.utils.swanlab_spool import SwanLabSpool
 import torch.distributed as dist
 
 
@@ -50,6 +51,7 @@ class OnPolicyRunner:
                  device='cpu',
                  multi_gpu=False):
 
+        self.train_cfg = train_cfg
         self.cfg=train_cfg["runner"]
         self.alg_cfg = train_cfg["algorithm"]
         self.policy_cfg = train_cfg["policy"]
@@ -117,6 +119,7 @@ class OnPolicyRunner:
         # Log
         self.log_dir = log_dir
         self.writer = None
+        self.swanlab_spool = None
         self.tot_timesteps = 0
         self.tot_time = 0
         self.current_learning_iteration = 0
@@ -133,12 +136,35 @@ class OnPolicyRunner:
 
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
-        # initialize writer
-        if self.cfg['use_wandb'] and not self.disable_logs:
-            import wandb
-            wandb.init(project="rsl_rl", config=self.cfg, name=self.cfg['run_name'], notes=self.cfg['wandb_note'] if 'wandb_note' in self.cfg else '', entity=self.cfg['wandb_entity'] if 'wandb_entity' in self.cfg else None)
-            # Start tensorboard logging
+        if self.cfg.get("use_swanlab", True) and not self.disable_logs:
+            spool_dir = os.getenv("VIDEOMIMIC_SWANLAB_DIR") or self.cfg.get("swanlab_dir")
+            if spool_dir is None and self.log_dir is not None:
+                spool_dir = os.path.join(self.log_dir, "swanlab")
+            if spool_dir is not None:
+                self.swanlab_spool = SwanLabSpool(spool_dir, {
+                    "project": self.cfg.get("swanlab_project", "rsl_rl"),
+                    "workspace": self.cfg.get("swanlab_workspace"),
+                    "name": self.cfg["run_name"],
+                    "description": self.cfg.get("swanlab_note") or "",
+                    "config": self.train_cfg,
+                    "log_dir": self.log_dir,
+                }, rank=self.global_gpu_rank)
+                print(f"SwanLab journal: {self.swanlab_spool.directory}", flush=True)
+        status, error = "success", None
+        try:
+            self._learn(num_learning_iterations, init_at_random_ep_len)
+        except BaseException as exc:
+            status = "aborted" if isinstance(exc, KeyboardInterrupt) else "crashed"
+            error = repr(exc)
+            raise
+        finally:
+            if self.swanlab_spool is not None:
+                self.swanlab_spool.finish(status, error)
+            if self.writer is not None:
+                self.writer.close()
+                self.writer = None
 
+    def _learn(self, num_learning_iterations, init_at_random_ep_len=False):
         if self.log_dir is not None and self.writer is None and not self.disable_logs:
             self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
         if init_at_random_ep_len:
@@ -180,7 +206,10 @@ class OnPolicyRunner:
             # Rollout
             with torch.inference_mode():
                 for i in range(self.num_steps_per_env):
-                    actions = self.alg.act(obs)
+                    actions = self.alg.act(
+                        obs,
+                        auxiliary_observations=getattr(self.env, "extras", {}).get("auxiliary"),
+                    )
                     obs, rewards, dones, infos = self.env.step(actions)
                     obs = {k: v.to(self.device) for k, v in obs.items()}
                     rewards, dones = rewards.to(self.device), dones.to(self.device)
@@ -210,12 +239,13 @@ class OnPolicyRunner:
             learn_time = stop - start
             if self.log_dir is not None:
                 self.log(locals())
-            if it % self.save_interval == 0 and not self.disable_logs:
+            self.current_learning_iteration = it + 1
+            if self.log_dir is not None and it % self.save_interval == 0 and not self.disable_logs:
                 self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
             ep_infos.clear()
         
-        self.current_learning_iteration += num_learning_iterations
-        self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
+        if self.log_dir is not None and not self.disable_logs:
+            self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
 
     def log(self, locs, width=80, pad=35):
 
@@ -230,14 +260,14 @@ class OnPolicyRunner:
         self.tot_timesteps += collection_size
         self.tot_time += locs['collection_time'] + locs['learn_time']
         iteration_time = locs['collection_time'] + locs['learn_time']
-        wandb_metrics = {}
+        metrics = {}
 
         def add_scalar(key, value, step):
             self.writer.add_scalar(key, value, step)
-            if self.cfg['use_wandb']:
+            if self.swanlab_spool is not None:
                 if isinstance(value, torch.Tensor):
                     value = value.detach().mean().item()
-                wandb_metrics[key] = value
+                metrics[key] = value
 
         ep_string = f''
         if locs['ep_infos']:
@@ -297,14 +327,26 @@ class OnPolicyRunner:
         discriminator_stats = getattr(self.alg, "last_discriminator_stats", {})
         for key, value in discriminator_stats.items():
             add_scalar(f'Discriminator/{key}', value, locs['it'])
+        real_only_style_classifier_stats = getattr(
+            self.alg, "last_real_only_style_classifier_stats", {}
+        )
+        for key, value in real_only_style_classifier_stats.items():
+            add_scalar(f'RealOnlyStyleClassifier/{key}', value, locs['it'])
         latent_discriminator_stats = getattr(self.alg, "last_latent_discriminator_stats", {})
         for key, value in latent_discriminator_stats.items():
             add_scalar(f'LatentDiscriminator/{key}', value, locs['it'])
         auxiliary_loss_stats = getattr(self.alg, "last_auxiliary_loss_stats", {})
         for key, value in auxiliary_loss_stats.items():
+            if key in {
+                "style_consistency",
+                "weighted_style_consistency",
+            } or key.startswith("style_consistency_"):
+                continue
             add_scalar(f'Auxiliary/{key}', value, locs['it'])
         style_gradient_stats = getattr(self.alg, "last_style_gradient_stats", {})
         for key, value in style_gradient_stats.items():
+            if key.startswith("style_consistency_") or key.startswith("latent_style_ce_"):
+                continue
             add_scalar(f'GradientNorm/style/{key}', value, locs['it'])
         add_scalar('Policy/mean_noise_std', mean_std.item(), locs['it'])
         add_scalar('Perf/total_fps', fps, locs['it'])
@@ -369,11 +411,10 @@ class OnPolicyRunner:
             add_scalar('Network/attention_terrain_height_critic', torch.abs(critic_attention).mean(), locs['it'])
             add_scalar('Network/max_attention_terrain_height_critic', critic_attention.max(), locs['it'])
 
-        if self.cfg['use_wandb'] and len(wandb_metrics) > 0:
-            import wandb
-            wandb.log(wandb_metrics, step=locs['it'])
+        if self.swanlab_spool is not None and metrics:
+            self.swanlab_spool.log(locs['it'], metrics, self.tot_time)
 
-        str = f" \033[1m Learning iteration {locs['it']}/{self.current_learning_iteration + locs['num_learning_iterations']} \033[0m "
+        str = f" \033[1m Learning iteration {locs['it']}/{locs['tot_iter']} \033[0m "
 
         if len(locs['rewbuffer']) > 0:
             log_string = (f"""{'#' * width}\n"""
@@ -408,8 +449,12 @@ class OnPolicyRunner:
                        f"""{'ETA:':>{pad}} {self.tot_time / (locs['it'] + 1) * (
                                locs['num_learning_iterations'] - locs['it']):.1f}s\n""")
         print(log_string)
+        if self.swanlab_spool is not None:
+            self.swanlab_spool.console(locs['it'], log_string)
 
     def save(self, path, infos=None):
+        if self.disable_logs:
+            return
         checkpoint = {
             'model_state_dict': self.alg.actor_critic.state_dict(),
             'optimizer_state_dict': self.alg.optimizer.state_dict(),
@@ -421,6 +466,16 @@ class OnPolicyRunner:
             checkpoint['discriminator_state_dict'] = self.alg.discriminator.state_dict()
         if getattr(self.alg, "discriminator_optimizer", None) is not None:
             checkpoint['discriminator_optimizer_state_dict'] = self.alg.discriminator_optimizer.state_dict()
+        if getattr(self.alg, "real_only_style_classifier", None) is not None:
+            checkpoint['real_only_style_classifier_state_dict'] = (
+                self.alg.real_only_style_classifier.state_dict()
+            )
+        if getattr(
+            self.alg, "real_only_style_classifier_optimizer", None
+        ) is not None:
+            checkpoint['real_only_style_classifier_optimizer_state_dict'] = (
+                self.alg.real_only_style_classifier_optimizer.state_dict()
+            )
         if getattr(self.alg, "latent_discriminator", None) is not None:
             checkpoint['latent_discriminator_state_dict'] = self.alg.latent_discriminator.state_dict()
         if getattr(self.alg, "latent_discriminator_optimizer", None) is not None:
@@ -431,10 +486,30 @@ class OnPolicyRunner:
         checkpoint['latent_stage2_iteration'] = getattr(
             self.alg, "_latent_stage2_iteration", 0
         )
-        torch.save(checkpoint, path)
-        if self.cfg['use_wandb'] and not self.disable_logs:
-            import wandb
-            wandb.save(path)
+        checkpoint['discriminator_reward_start_iteration'] = getattr(
+            self.alg, "_discriminator_reward_start_iteration", None
+        )
+        checkpoint['discriminator_training_start_iteration'] = getattr(
+            self.alg, "_discriminator_training_start_iteration", None
+        )
+        checkpoint['style_contrastive_effective_coef'] = getattr(
+            self.alg,
+            "_effective_style_contrastive_loss_coef",
+            None,
+        )
+        checkpoint['style_contrastive_plateau_active'] = getattr(
+            self.alg,
+            "_style_contrastive_plateau_active",
+            False,
+        )
+        checkpoint['motion_contrastive_effective_coef'] = self.alg._effective_motion_contrastive_loss_coef
+        checkpoint['motion_contrastive_plateau_active'] = self.alg._motion_contrastive_plateau_active
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        temporary_path = path + '.tmp'
+        torch.save(checkpoint, temporary_path)
+        os.replace(temporary_path, path)
+        if self.swanlab_spool is not None:
+            self.swanlab_spool.checkpoint(path)
 
     def load(self, path, load_optimizer=True):
         if self.multi_gpu and self.multi_gpu_rank != 0:
@@ -455,8 +530,29 @@ class OnPolicyRunner:
                 discriminator_optimizer_state_dict,
             )
         if (
+            'real_only_style_classifier_state_dict' in loaded_dict
+            and hasattr(
+                self.alg, "load_real_only_style_classifier_state_dict"
+            )
+            and getattr(
+                self.alg, "use_real_only_style_classifier", False
+            )
+        ):
+            classifier_optimizer_state_dict = (
+                loaded_dict.get(
+                    'real_only_style_classifier_optimizer_state_dict', None
+                )
+                if load_optimizer
+                else None
+            )
+            self.alg.load_real_only_style_classifier_state_dict(
+                loaded_dict['real_only_style_classifier_state_dict'],
+                classifier_optimizer_state_dict,
+            )
+        if (
             'latent_discriminator_state_dict' in loaded_dict
             and hasattr(self.alg, "load_latent_discriminator_state_dict")
+            and getattr(self.alg, "use_latent_discriminator", False)
         ):
             latent_discriminator_optimizer_state_dict = (
                 loaded_dict.get('latent_discriminator_optimizer_state_dict', None)
@@ -478,6 +574,25 @@ class OnPolicyRunner:
                 int(loaded_dict['iter'])
                 - int(self.alg._latent_stage2_start_iteration),
             )
+        if 'discriminator_reward_start_iteration' in loaded_dict:
+            self.alg._discriminator_reward_start_iteration = loaded_dict[
+                'discriminator_reward_start_iteration'
+            ]
+        if 'discriminator_training_start_iteration' in loaded_dict:
+            self.alg._discriminator_training_start_iteration = loaded_dict[
+                'discriminator_training_start_iteration'
+            ]
+        if (self.alg.auxiliary_style_contrastive_loss_coef > 0.0
+                and loaded_dict.get('style_contrastive_effective_coef') is not None):
+            self.alg._effective_style_contrastive_loss_coef = float(
+                loaded_dict['style_contrastive_effective_coef']
+            )
+        if (self.alg.auxiliary_style_contrastive_loss_coef > 0.0
+                and 'style_contrastive_plateau_active' in loaded_dict):
+            self.alg._style_contrastive_plateau_active = bool(
+                loaded_dict['style_contrastive_plateau_active']
+            )
+        self.alg.load_motion_contrastive_state(loaded_dict)
         self.current_learning_iteration = loaded_dict['iter']
         return loaded_dict['infos']
 

@@ -117,8 +117,11 @@ class TaskRegistry():
         # override cfg from args (if specified)
         _, train_cfg = update_cfg_from_args(None, train_cfg, args)
 
-        train_cfg.runner.use_wandb = not args.no_use_wandb
-        train_cfg.runner.wandb_note = args.wandb_note
+        train_cfg.runner.use_swanlab = not args.no_use_swanlab
+        train_cfg.runner.swanlab_note = args.swanlab_note
+        train_cfg.runner.swanlab_project = args.swanlab_project
+        train_cfg.runner.swanlab_workspace = args.swanlab_workspace
+        train_cfg.runner.swanlab_dir = os.getenv("VIDEOMIMIC_SWANLAB_DIR") or args.swanlab_dir
         if train_overrides is not None:
             update_cfg_from_overrides(train_cfg, train_overrides)
 
@@ -127,6 +130,7 @@ class TaskRegistry():
             total_run_name += '_' + train_cfg.runner.run_name
         else:
             total_run_name += '_' + train_cfg.runner.experiment_name
+        total_run_name = os.getenv("VIDEOMIMIC_RUN_NAME") or total_run_name
         train_cfg.runner.run_name = total_run_name
 
         if log_root=="default":

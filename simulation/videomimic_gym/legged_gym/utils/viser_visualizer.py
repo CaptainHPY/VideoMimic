@@ -1667,28 +1667,11 @@ class LeggedRobotViser:
                 runs = dated_runs + other_runs
                 if 'exported' in runs: runs.remove('exported')
 
-                self.wandb_run_info = {}
-                wandb_options = []
-                # # Get wandb runs
-                # try:
-                #     print("Fetching latest wandb runs...")
-                #     import wandb
-                #     api = wandb.Api()
-                #     wandb_runs = list(api.runs("rsl_rl", order="-created_at", per_page=30))[:30]
-                #     print(f"Found {len(wandb_runs)} wandb runs")
-                #     # Store both name and ID for wandb runs
-                #     self.wandb_run_info = {f"wandb_{run.name}": run.id for run in wandb_runs}
-                #     wandb_options = list(self.wandb_run_info.keys())
-                # except Exception as e:
-                #     print(f"Warning: Could not fetch wandb runs: {e}")
-                #     wandb_options = []
-                #     self.wandb_run_info = {}
-                
                 # Update dropdown options
                 if self.checkpoint_selection is not None:
-                    # Include the initial checkpoint and wandb runs in the list
-                    self.checkpoint_selection.options = ["Initial Checkpoint"] + wandb_options + runs
-                    if runs or wandb_options:
+                    # Include the initial checkpoint and local runs in the list
+                    self.checkpoint_selection.options = ["Initial Checkpoint"] + runs
+                    if runs:
                         # Keep the current value if it exists in the new options, otherwise use Initial Checkpoint
                         current_value = self.checkpoint_selection.value
                         if current_value not in self.checkpoint_selection.options:
@@ -1706,11 +1689,7 @@ class LeggedRobotViser:
         @self.checkpoint_selection.on_update
         def _(event) -> None:
             if self.checkpoint_selection.value and self.checkpoint_selection.value != "Initial Checkpoint":
-                # If it's a wandb run, use the stored ID
-                if self.checkpoint_selection.value in self.wandb_run_info:
-                    self.on_checkpoint_selected("wandb_id_" + self.wandb_run_info[self.checkpoint_selection.value])
-                else:
-                    self.on_checkpoint_selected(self.checkpoint_selection.value)
+                self.on_checkpoint_selected(self.checkpoint_selection.value)
         
         # Do initial refresh
         refresh_checkpoint_list()

@@ -1,0 +1,3 @@
+# Install only in the separate Python >=3.9 reporting environment.
+# The acknowledgement adapter is validated against the 0.10.3 SDK protocol.
+swanlab>=0.10.3,<0.11.0

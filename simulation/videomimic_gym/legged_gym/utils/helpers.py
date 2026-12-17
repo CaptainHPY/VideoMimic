@@ -12,7 +12,6 @@ from dataclasses import dataclass
 
 
 from legged_gym import LEGGED_GYM_ROOT_DIR, LEGGED_GYM_ENVS_DIR
-import wandb
 from typing import Optional, Dict, Any
 
 def class_to_dict(obj) -> dict:
@@ -79,153 +78,21 @@ def parse_sim_params(args, cfg):
 
     return sim_params
 
-# def get_load_path(root: str, load_run: str = '', checkpoint: int = -1) -> str:
-#     """
-#     Get the path to load a checkpoint from.
-    
-#     Args:
-#         root: Root directory containing checkpoints
-#         load_run: Name of the run to load from. If it's a wandb run ID, will download from wandb
-#         checkpoint: Checkpoint number to load. -1 for latest checkpoint
-    
-#     Returns:
-#         Path to the checkpoint file
-#     """
-#     # Check if this is a wandb run ID (they are typically alphanumeric)
-#     if load_run and all(c.isalnum() or c == '-' for c in load_run):
-#         print(f"Downloading checkpoint from wandb run ID: {load_run}")
-        
-#         # Initialize wandb API
-#         api = wandb.Api()
-        
-#         try:
-#             # Get the specific run using its ID
-#             run = api.run(f"rsl_rl/{load_run}")
-            
-#             # Get all checkpoint files
-#             files = run.files()
-#             checkpoint_files = [f for f in files if 'model_' in f.name and f.name.endswith('.pt')]
-            
-#             if not checkpoint_files:
-#                 raise ValueError(f"No checkpoints found for wandb run {load_run}")
-            
-#             # Get the latest checkpoint
-#             latest_checkpoint = max(checkpoint_files, key=lambda x: int(x.name.split('model_')[1].split('.')[0]))
-            
-#             # Create target directory using run name
-#             target_dir = os.path.join(root, run.name)
-#             os.makedirs(target_dir, exist_ok=True)
-            
-#             # Download the checkpoint
-#             target_path = os.path.join(target_dir, latest_checkpoint.name)
-#             print(f"Downloading checkpoint to {target_path}")
-#             latest_checkpoint.download(root=target_dir, replace=True)
-#             print("Download complete!")
-            
-#             return target_path
-#         except Exception as e:
-#             print(f"Error downloading from wandb: {e}")
-#             raise
-    
-#     # Handle local checkpoints as before
-#     if load_run == '':
-#         load_run = os.listdir(root)[-1]
-#     checkpoint_root = os.path.join(root, load_run)
-#     if checkpoint == -1:
-#         models = [file for file in os.listdir(checkpoint_root) if 'model_' in file]
-#         models.sort(key=lambda m: '{0:0>15}'.format(m))
-#         model = models[-1]
-#         checkpoint = int(model.split('_')[-1].split('.')[0])
-#     return os.path.join(checkpoint_root, f'model_{checkpoint}.pt')
+def get_load_path(root: str, load_run: str = '', checkpoint: int = -1,
+                  multi_gpu: bool = False, multi_gpu_rank: int = 0) -> str:
+    """Resolve a local checkpoint file or run directory, without network access."""
+    from rsl_rl.utils.utils import get_checkpoint_path
 
-def get_wandb_path(root: str, load_run: str, multi_gpu: bool = False, multi_gpu_rank: int = 0) -> str:
-    """
-    Get the path to a wandb checkpoint.
-    
-    Args:
-        root: Root directory to save the checkpoint
-        load_run: Either a wandb run ID or a name prefixed with 'wandb_'
-    
-    Returns:
-        Path to the downloaded checkpoint file
-    """
-    api = wandb.Api()
-    run_id = None
-    
-    # Handle run ID
-    # if all(c.isalnum() or c == '-' for c in load_run):
-        # run_id = load_run
-    if load_run.startswith('wandb_id_'):
-        run_id = load_run[9:]
-    # Handle run name
-    elif load_run.startswith('wandb_'):
-        run_name = load_run[6:]  # Remove 'wandb_' prefix
-        runs = list(api.runs("rsl_rl", filters={"display_name": run_name}))
+    if load_run in ('', '-1', -1, None):
+        runs = sorted(name for name in os.listdir(root)
+                      if os.path.isdir(os.path.join(root, name))
+                      and any(f.startswith('model_') and f.endswith('.pt')
+                              for f in os.listdir(os.path.join(root, name))))
         if not runs:
-            raise ValueError(f"No wandb run found with name: {run_name}")
-        if len(runs) > 1:
-            print(f"Warning: Multiple runs found with name {run_name}, using the most recent one")
-        run_id = runs[0].id
-    else:
-        return None
-    
-    print(f"Downloading checkpoint from wandb run ID: {run_id}")
-    
-    # Get the run and its checkpoints
-    run = api.run(f"rsl_rl/{run_id}")
-    files = run.files()
-    checkpoint_files = [f for f in files if 'model_' in f.name and f.name.endswith('.pt')]
-    
-    if not checkpoint_files:
-        raise ValueError(f"No checkpoints found for wandb run {run_id}")
-    
-    # Get the latest checkpoint
-    latest_checkpoint = max(checkpoint_files, key=lambda x: int(x.name.split('model_')[1].split('.')[0]))
-    
-    # Create target directory and download
-    if multi_gpu:
-        target_dir = os.path.join(root, run.name, f'rank_{multi_gpu_rank}')
-    else:
-        target_dir = os.path.join(root, run.name)
-    os.makedirs(target_dir, exist_ok=True)
-    
-    target_path = os.path.join(target_dir, latest_checkpoint.name)
-    print(f"Downloading checkpoint to {target_path}")
-    latest_checkpoint.download(root=target_dir, replace=True)
-    print("Download complete!")
-    
-    return target_path
+            raise FileNotFoundError(f"No local checkpoint runs in {root}")
+        load_run = runs[-1]
+    return get_checkpoint_path(os.path.join(root, str(load_run)), checkpoint)
 
-def get_load_path(root: str, load_run: str = '', checkpoint: int = -1, multi_gpu: bool = False, multi_gpu_rank: int = 0) -> str:
-    """
-    Get the path to load a checkpoint from.
-    
-    Args:
-        root: Root directory containing checkpoints
-        load_run: Name of the run to load from. Can be:
-                 - A wandb run ID (alphanumeric with hyphens)
-                 - A run name prefixed with 'wandb_'
-                 - A local run name
-        checkpoint: Checkpoint number to load. -1 for latest checkpoint
-    
-    Returns:
-        Path to the checkpoint file
-    """
-    # Try to get wandb path first
-    wandb_path = get_wandb_path(root, load_run, multi_gpu=multi_gpu, multi_gpu_rank=multi_gpu_rank)
-    if wandb_path is not None:
-        return wandb_path
-    
-    # Handle local checkpoints
-    if load_run == '':
-        load_run = os.listdir(root)[-1]
-    checkpoint_root = os.path.join(root, load_run)
-    if checkpoint == -1:
-        models = [file for file in os.listdir(checkpoint_root) if 'model_' in file]
-        models.sort(key=lambda m: '{0:0>15}'.format(m))
-        model = models[-1]
-        checkpoint = int(model.split('_')[-1].split('.')[0])
-    return os.path.join(checkpoint_root, f'model_{checkpoint}.pt')
 
 def update_cfg_from_args(env_cfg, cfg_train, args):
     # seed
@@ -353,8 +220,11 @@ def get_args():
         {"name": "--num_envs", "type": int, "help": "Number of environments to create. Overrides config file if provided."},
         {"name": "--seed", "type": int, "help": "Random seed. Overrides config file if provided."},
         {"name": "--max_iterations", "type": int, "help": "Maximum number of training iterations. Overrides config file if provided."},
-        {"name": "--no_use_wandb", "action": "store_true", "default": True, "help": "Disable using wandb for logging."},
-        {"name": "--wandb_note", "type": str, "help": "Note to add to wandb run."},
+        {"name": "--no_use_swanlab", "action": "store_true", "default": False, "help": "Disable the local SwanLab journal."},
+        {"name": "--swanlab_note", "type": str, "help": "Description of the SwanLab experiment."},
+        {"name": "--swanlab_project", "type": str, "default": "rsl_rl", "help": "SwanLab project."},
+        {"name": "--swanlab_workspace", "type": str, "help": "SwanLab workspace or organization."},
+        {"name": "--swanlab_dir", "type": str, "help": "Directory for the experiment journal."},
         {"name": "--multi_gpu", "action": "store_true", "default": False, "help": "Whether to enable multi-gpu training", },
 
 

@@ -71,80 +71,23 @@ def unpad_trajectories(trajectories, masks):
     # Need to transpose before and after the masking to have proper reshaping
     return trajectories.transpose(1, 0)[masks.transpose(1, 0)].view(-1, trajectories.shape[0], trajectories.shape[-1]).transpose(1, 0)
 
-def get_wandb_path(load_run: str, multi_gpu: bool = False, multi_gpu_rank: int = 0) -> str:
-    """
-    Get the path to a wandb checkpoint.
-    Saves in a temp folder in /tmp
-    
-    Args:
-        load_run: Either a wandb run ID or a name prefixed with 'wandb_'
-    
-    Returns:
-        Path to the downloaded checkpoint file
-    """
-    import wandb
-    api = wandb.Api()
-    run_id = None
-    
-    # Handle run ID
-    # if all(c.isalnum() or c == '-' for c in load_run):
-        # run_id = load_run
-    if load_run.startswith('wandb_id_'):
-        run_id = load_run[9:]
-    # Handle run name
-    elif load_run.startswith('wandb_'):
-        run_name = load_run[6:]  # Remove 'wandb_' prefix
-        runs = list(api.runs("rsl_rl", filters={"display_name": run_name}))
-        if not runs:
-            raise ValueError(f"No wandb run found with name: {run_name}")
-        if len(runs) > 1:
-            print(f"Warning: Multiple runs found with name {run_name}, using the most recent one")
-        run_id = runs[0].id
-    else:
-        return None
-    
-    print(f"Downloading checkpoint from wandb run ID: {run_id}")
-    
-    # Get the run and its checkpoints
-    run = api.run(f"rsl_rl/{run_id}")
-    files = run.files()
-    checkpoint_files = [f for f in files if 'model_' in f.name and f.name.endswith('.pt')]
-    
-    if not checkpoint_files:
-        raise ValueError(f"No checkpoints found for wandb run {run_id}")
-    
-    # Get the latest checkpoint
-    latest_checkpoint = max(checkpoint_files, key=lambda x: int(x.name.split('model_')[1].split('.')[0]))
-    
-    # Create target directory and download
-    if multi_gpu:
-        target_dir = os.path.join('/tmp/wandb_checkpoints/', run.name, f'rank_{multi_gpu_rank}')
-    else:
-        target_dir = os.path.join('/tmp/wandb_checkpoints/', run.name)
-    os.makedirs(target_dir, exist_ok=True)
-    
-    target_path = os.path.join(target_dir, latest_checkpoint.name)
-    print(f"Downloading checkpoint to {target_path}")
-    latest_checkpoint.download(root=target_dir, replace=True)
-    print("Download complete!")
-    
-    return target_path
-
 def get_checkpoint_path(log_dir_or_checkpoint_path, checkpoint=-1, multi_gpu=False, multi_gpu_rank=0):
-    """Get the latest checkpoint from the log directory"""
-
-    wandb_path = get_wandb_path(log_dir_or_checkpoint_path, multi_gpu=multi_gpu, multi_gpu_rank=multi_gpu_rank)
-    if wandb_path is not None:
-        return wandb_path
-
-    if not os.path.isdir(log_dir_or_checkpoint_path):
-        return log_dir_or_checkpoint_path
-
-    if checkpoint==-1:
-        models = [file for file in os.listdir(log_dir_or_checkpoint_path) if 'model' in file]
-        models.sort(key=lambda m: '{0:0>15}'.format(m))
-        model = models[-1]
+    """Resolve an existing local .pt file or a directory's latest checkpoint."""
+    path = os.fspath(log_dir_or_checkpoint_path)
+    if os.path.isfile(path):
+        return path
+    if not os.path.isdir(path):
+        raise FileNotFoundError(f"Local checkpoint file or directory not found: {path}")
+    if checkpoint == -1:
+        models = [name for name in os.listdir(path)
+                  if name.startswith('model_') and name.endswith('.pt')
+                  and name[6:-3].isdigit()]
+        if not models:
+            raise FileNotFoundError(f"No model_<iteration>.pt checkpoints in {path}")
+        model = max(models, key=lambda name: int(name[6:-3]))
     else:
-        model = "model_{}.pt".format(checkpoint) 
-
-    return os.path.join(log_dir_or_checkpoint_path, model)
+        model = f"model_{checkpoint}.pt"
+    result = os.path.join(path, model)
+    if not os.path.isfile(result):
+        raise FileNotFoundError(f"Local checkpoint not found: {result}")
+    return result

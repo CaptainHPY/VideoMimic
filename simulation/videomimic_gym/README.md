@@ -56,7 +56,7 @@ torchrun --nproc-per-node <num_gpus> legged_gym/scripts/train.py --multi_gpu --t
 - `--sim_device`: Simulation computation device; specify CPU as `--sim_device=cpu`
 - `--rl_device`: Reinforcement learning computation device; specify CPU as `--rl_device=cpu`
 - `--multi_gpu`: Enable multi-GPU training
-- `--wandb_note`: Add notes to Weights & Biases logging (use quote `""` for strings with spaces)
+- `--swanlab_note`: Add a description to the SwanLab experiment (use quote `""` for strings with spaces)
 
 We also are able to override the parameters from the python configs by setting `--env.x=y` for environment parameters or `--train.x=y` for training parameters. Some of the most important parameters are detailed below:
 
@@ -139,7 +139,7 @@ We have two kinds of motion clips loading supported in the repository. They are 
 1. Multi-GPU RL Training:
 ```bash
 torchrun --nproc-per-node 2 legged_gym/scripts/train.py --multi_gpu --task=g1_deepmimic \
-  --headless --wandb_note "new_ft_old_terrains" \
+  --headless --swanlab_note "new_ft_old_terrains" \
   --env.deepmimic.use_amass=False \
   --load_run 20250225_132031_g1_deepmimic --resume \
   --env.deepmimic.use_human_videos=True \
@@ -159,7 +159,7 @@ torchrun --nproc-per-node 2 legged_gym/scripts/train.py --multi_gpu --task=g1_de
 2. Policy Cloning (DAgger):
 ```bash
 torchrun --nproc_per_node 2 legged_gym/scripts/train.py --task=g1_deepmimic_dagger \
-  --multi_gpu --headless --wandb_note "distill" \
+  --multi_gpu --headless --swanlab_note "distill" \
   --env.deepmimic.use_amass=False \
   --env.terrain.n_rows=10 \
   --env.deepmimic.amass_terrain_difficulty=1 \
@@ -193,7 +193,102 @@ torchrun --nproc-per-node 2 legged_gym/scripts/train.py \
 
 (if you don't have multiple GPUs remove the `multi_gpu` arg and just do `python legged_gym/scripts/train.py` instead.)
 
-Checkpoint will be saved in `logs/g1_deepmimic/TAG` where the tag depends on the date and time. If you have WandB configured you should see a run with this tag also appear in there.
+Checkpoint will be saved in `logs/g1_deepmimic/TAG` where the tag depends on the date and time. SwanLab reporting uses a separate Python environment; see the instructions below.
+
+#### Live SwanLab reporting with two Python environments
+
+Keep the existing `rlgpu` environment (Python 3.8 / Isaac Gym). Create the reporting
+environment separately; do not install its requirements into `rlgpu`:
+
+```bash
+conda create -n swanlab_report python=3.9 pip -y
+conda run -n swanlab_report python -m pip install -r requirements-swanlab-report.txt
+conda run --no-capture-output -n swanlab_report swanlab login
+```
+
+From the **simulation root**, start Stage 3 training and live reporting together:
+
+```bash
+bash videomimic_gym/legged_gym/scripts/train_with_swanlab.sh
+```
+
+The wrapper defaults to `rlgpu` for training and `swanlab_report` for reporting.
+It starts the existing Stage 3 script, which defaults to GPUs 2 and 3. Override
+the dataset-adaptation checkpoint, devices, and training settings as needed:
+
+```bash
+LOAD_RUN=20260929_170652_g1_deepmimic \
+CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 \
+bash videomimic_gym/legged_gym/scripts/train_with_swanlab.sh \
+  videomimic_gym/legged_gym/scripts/train_stage_3_style_transfer.sh \
+  --swanlab_project videomimic \
+  --swanlab_note "Stage 3 style transfer" \
+  --max_iterations 100000
+```
+
+Additional arguments are forwarded by the Stage 3 script to `train.py`. The wrapper
+can also run other training scripts; those scripts must forward `"$@"` if you
+want to pass extra arguments through them. Use `TRAIN_ENV` and `REPORT_ENV` to
+select different Conda environment names.
+Set `VIDEOMIMIC_SWANLAB_DIR` to choose a fresh journal directory for the wrapper;
+this shared directory takes precedence over training-side `--swanlab_dir` overrides.
+
+Only global rank 0 writes the experiment journal, once per learning iteration.
+The wrapper prints its absolute directory, under `videomimic_gym/swanlab_runs/`:
+
+- `metadata.json`: persistent experiment ID, name, project, configuration, and model log directory.
+- `events.jsonl`: flushed metric batches, per-iteration console text, checkpoint paths, and training end status.
+- `progress.json`: SDK submission cursor and separately confirmed cloud cursor.
+- `sdk/`: SwanLab's own local buffers; keep these and the source journal for recovery.
+- `reporter.log`: reporting process output; follow it with `tail -f`.
+- `producer_done.json`: wrapper completion marker, including the training exit code.
+
+The reporting process tails this journal every second, prints rank 0's per-iteration
+training summaries for SwanLab's terminal-log capture, and uploads metrics and
+completed `.pt` checkpoints. The summaries also appear in `reporter.log`; startup
+output and arbitrary training stdout/stderr are not captured by this journal.
+Training does not import SwanLab or access the
+network. TensorBoard and local checkpoints remain available. To upload only
+metrics, set `SWANLAB_NO_CHECKPOINTS=1` on the wrapper.
+
+After training ends, the wrapper waits up to `SWANLAB_DRAIN_TIMEOUT` seconds
+(default 120) for uploads and `swanlab.finish()`. If uploads are interrupted,
+training's exit status is preserved and the backlog remains on disk. Resume
+reporting, including while training is still running, with:
+
+```bash
+conda run --no-capture-output -n swanlab_report \
+  python videomimic_gym/legged_gym/scripts/report_swanlab.py \
+  --spool-dir /absolute/path/printed/by/the/wrapper
+```
+
+Use the same `--no-checkpoints` option when resuming a metrics-only report. Do not
+run two reporters against the same directory. The lock is released automatically
+if a process dies. For a stopped training job without a completion marker, add
+`--once` to drain the current backlog and exit. Use a **new journal directory for
+each training job**; resuming a checkpoint starts a new experiment as before.
+
+`swanlab.log()` is asynchronous, so accepted records are not immediately marked
+as cloud-confirmed. On reporter restart, unconfirmed source records are rebuilt
+into an offline SDK run and range-synced to the same experiment ID before live
+reporting resumes. Range replay can backfill older missing steps and console text. Delivery uses
+retry/replay semantics; a crash around confirmation may replay records again.
+The acknowledgement adapter is scoped to SDK `>=0.10.3,<0.11.0` because that SDK
+logs some upload errors instead of raising them; revalidate it before upgrading.
+
+For a local validation without cloud access, set `SWANLAB_REPORT_MODE=offline`;
+the reporter stores SDK data but does not mark it cloud-confirmed. A later normal
+reporter run uploads the source backlog.
+
+Standalone training scripts also write a journal by default to
+`logs/<experiment>/<run>/swanlab/`, but require a separate reporter command for
+live upload. `--no_use_swanlab` disables the journal. `--swanlab_workspace` selects
+an organization. Checkpoint restoration, teacher loading, and the viewer use
+**local files/directories**; download cloud checkpoints to local storage before
+using `--load_run` or `policy_to_clone`. No experiment-tracking SDK is required
+in the training environment. Existing installed dependency metadata can be
+refreshed with `python -m pip install --no-deps -e videomimic_gym` from the
+simulation root in `rlgpu`.
 
 ---
 

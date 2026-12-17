@@ -45,7 +45,7 @@ def place_trace(args, unknown):
     # load policy
     train_cfg.runner.resume = True
 
-    args.use_wandb = False
+    args.no_use_swanlab = True
     if not train_cfg.runner.resume:
         print(f'\n\n\nWARNING NOT RESUMING\n\n\n')
     ppo_runner, train_cfg = task_registry.make_alg_runner(env=env, name=args.task, args=args, train_cfg=train_cfg, train_overrides=train_overrides)
