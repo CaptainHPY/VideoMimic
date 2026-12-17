@@ -134,8 +134,12 @@ class RobotDeepMimic(LeggedRobot):
     
     def _init_buffers(self):
         super()._init_buffers()
-        self.last_contact_state = torch.zeros(self.num_envs, 2, device=self.device)
-        self.last_target_contact = torch.zeros(self.num_envs, 2, device=self.device)
+        self.last_contact_state = torch.zeros(
+            self.num_envs, 2, dtype=torch.bool, device=self.device
+        )
+        self.last_target_contact = torch.zeros(
+            self.num_envs, 2, dtype=torch.bool, device=self.device
+        )
     
     def get_terrain_paths(self):
         return self.terrain_paths
@@ -230,7 +234,9 @@ class RobotDeepMimic(LeggedRobot):
         }
 
         if hasattr(self, "feet_indices"):
-            discriminator_obs["generated_feet_pos"] = self.env_rigid_body_pos[:, self.feet_indices].detach()
+            discriminator_obs["generated_feet_pos"] = (
+                self._get_observation_feet_pos().detach()
+            )
 
         content_contacts = getattr(self, "content_target_contacts", None)
         if content_contacts is not None:
@@ -308,13 +314,32 @@ class RobotDeepMimic(LeggedRobot):
 
         return self._validate_obs_tensor(obs, name)
 
+    def _get_deepmimic_group_sizes(self):
+        """Return the flattened channel count of each semantic DeepMimic group."""
+        K = self.cfg.deepmimic.num_next_obs
+        num_tracked_links = self.cfg.deepmimic.num_tracked_links
+        num_contacts = (
+            0
+            if self.cfg.deepmimic.contact_names is None
+            else len(self.cfg.deepmimic.contact_names)
+        )
+        return (
+            num_tracked_links,                 # tracked-link heights
+            4 * K,                             # root quaternion error/reference
+            3 * K,                             # root position error/reference
+            self.num_dof * K,                  # joint error/reference
+            3 * num_tracked_links * K,         # link position error/reference
+            3 * num_tracked_links,             # reference link velocity
+            (K + 3) * num_contacts,             # current/target/contact-history flags
+        )
+
     def _build_auxiliary_observations(self):
         if self.style_replay_data_loader is None:
             return None
 
         style_metadata = {
             "style_label": self.style_replay_data_loader.get_style_labels().detach(),
-            "style_clip_index": self.style_replay_data_loader.episode_indices.detach(),
+            "style_clip_index": self.style_replay_data_loader.episode_indices.detach().clone(),
             "style_content_id": self.style_replay_data_loader.get_content_ids().detach(),
             "style_label_count": torch.full(
                 (self.num_envs,),
@@ -323,15 +348,6 @@ class RobotDeepMimic(LeggedRobot):
                 device=self.device,
             ),
         }
-        content_deepmimic = self.obs_dict.get("content_deepmimic")
-        style_deepmimic = self.obs_dict.get("style_deepmimic")
-        if content_deepmimic is not None and style_deepmimic is not None:
-            return {
-                "content_deepmimic": content_deepmimic.detach(),
-                "style_deepmimic": style_deepmimic.detach(),
-                **style_metadata,
-            }
-
         K = self.cfg.deepmimic.num_next_obs
         content_state = self.replay_data_loader.get_next_data(K=K)
         style_state = self.style_replay_data_loader.get_next_data(K=K)
@@ -355,9 +371,45 @@ class RobotDeepMimic(LeggedRobot):
             "auxiliary_style_reference",
         )
 
+        content_deepmimic = self.obs_dict.get("content_deepmimic")
+        if content_deepmimic is None:
+            content_deepmimic = content_reference
+        # G's style condition is canonical by construction.  Use the local
+        # reference tensor directly so auxiliary training cannot accidentally
+        # fall back to a legacy robot-relative observation.
+        style_deepmimic = style_reference
+
+        group_sizes = self._get_deepmimic_group_sizes()
+        link_position_start = sum(group_sizes[:4])
+        link_position_size = group_sizes[4]
+        content_link_position = content_deepmimic[
+            :, link_position_start:link_position_start + link_position_size
+        ]
+        content_link_position_rms = content_link_position.pow(2).mean(dim=-1).sqrt()
+
+        # Physical reference proxy in the same joint order/units as P actions.
+        # This is a joint target, not an inverse-dynamics or teacher action.
+        motion_reference = {}
+        if self.cfg.control.control_type == 'P':
+            action_scale = torch.as_tensor(
+                self.cfg.control.action_scale, device=self.device
+            )
+            if not torch.isfinite(action_scale).all() or (action_scale <= 0).any():
+                raise ValueError('Motion reference action_scale must be finite and positive')
+            motion_reference['style_reference_joint_targets'] = (
+                (style_state.motors[:, 0] - self.default_dof_pos) / action_scale
+            ).detach()
+
         return {
-            "content_deepmimic": content_reference.detach(),
-            "style_deepmimic": style_reference.detach(),
+            # Content remains robot-relative; style conditioning and its anchor
+            # use the same canonical reference-only representation.
+            "content_deepmimic": content_deepmimic.detach(),
+            "content_reference_deepmimic": content_reference.detach(),
+            "style_deepmimic": style_deepmimic.detach(),
+            "style_reference_deepmimic": style_reference.detach(),
+            "monitor_just_reset": self.reset_buf.detach().clone(),
+            "monitor_content_link_position_rms": content_link_position_rms.detach(),
+            **motion_reference,
             **style_metadata,
         }
 
@@ -590,12 +642,101 @@ class RobotDeepMimic(LeggedRobot):
         
         super().reset_idx(env_ids)
 
+        # reset_idx() changes replay-loader indices after the regular
+        # post-physics replay update.  Refresh the cached targets now so every
+        # reset-frame observation refers to the new clip rather than the clip
+        # that just terminated.
+        self.update_replay_data()
+        self._update_style_replay_data()
+
         # ensure that actions are correct to match the traj to prevent random large jerks
         if len(env_ids) > 0:
             self.actions[env_ids] = (self.dof_pos[env_ids] - self.default_dof_pos) / self.cfg.control.action_scale
             self.last_actions[env_ids] = self.actions[env_ids]
             self.last_last_actions[env_ids] = self.last_actions[env_ids]
             self.last_dof_vel[env_ids] = self.dof_vel[env_ids]
+
+            # A rigid-body tensor refresh does not run articulated-body forward
+            # kinematics.  Seed the link-height cache from the new current
+            # reference; the next physics step will overwrite it with raycasts
+            # from the actual simulated link poses.
+            link_height_sensor = self.get_sensor('link_heights')
+            if (
+                link_height_sensor is not None
+                and self.content_target_link_pos is not None
+            ):
+                reference_heights = self.content_target_link_pos[env_ids, :, 2]
+                link_height_sensor.depth_map[env_ids] = torch.clamp(
+                    reference_heights,
+                    min=0.0,
+                    max=float(link_height_sensor.cfg.max_distance),
+                )
+
+    def _reset_observation_mask(self):
+        """Environments whose rigid-body cache still predates indexed reset."""
+        return self.reset_buf.bool() & (self.episode_length_buf == 0)
+
+    def _get_observation_tracked_link_pos(self):
+        """Return reset-safe tracked-link positions in the environment frame."""
+        link_pos = self.env_rigid_body_pos[:, self.tracked_body_indices]
+        reset_mask = self._reset_observation_mask()
+        if reset_mask.any() and self.content_target_link_pos is not None:
+            link_pos = link_pos.clone()
+            link_pos[reset_mask] = self.content_target_link_pos[reset_mask]
+        return link_pos
+
+    def _get_observation_torso_pose(self):
+        """Return reset-safe torso position/quaternion in the environment frame."""
+        torso_pos = self.env_rigid_body_pos[:, self.torso_index]
+        torso_quat = self.rigid_body_quat[:, self.torso_index]
+        reset_mask = self._reset_observation_mask()
+        if (
+            reset_mask.any()
+            and self.content_target_extra_link_pos is not None
+            and self.content_target_extra_link_quat is not None
+        ):
+            torso_pos = torso_pos.clone()
+            torso_quat = torso_quat.clone()
+            torso_pos[reset_mask] = self.content_target_extra_link_pos[
+                reset_mask, self.extra_link_torso_index
+            ]
+            torso_quat[reset_mask] = self.content_target_extra_link_quat[
+                reset_mask, self.extra_link_torso_index
+            ]
+        return torso_pos, self._safe_quat(torso_quat)
+
+    def _get_observation_feet_pos(self):
+        """Return reset-safe foot positions in the environment frame."""
+        feet_pos = self.env_rigid_body_pos[:, self.feet_indices]
+        reset_mask = self._reset_observation_mask()
+        if reset_mask.any() and self.content_target_link_pos is not None:
+            tracked_foot_indices = getattr(
+                self, "_observation_tracked_foot_indices", None
+            )
+            if tracked_foot_indices is None:
+                # Resolve this mapping once.  Rebuilding it every observation
+                # would convert CUDA indices to Python integers every frame.
+                foot_names = [
+                    self.body_names[int(index)] for index in self.feet_indices
+                ]
+                if any(name not in self.tracked_body_names for name in foot_names):
+                    # A dataset without the simulated foot among its tracked
+                    # links cannot provide a safe reference replacement.
+                    self._observation_tracked_foot_indices = False
+                    return feet_pos
+                tracked_foot_indices = torch.tensor(
+                    [self.tracked_body_names.index(name) for name in foot_names],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                self._observation_tracked_foot_indices = tracked_foot_indices
+            elif tracked_foot_indices is False:
+                return feet_pos
+            feet_pos = feet_pos.clone()
+            feet_pos[reset_mask] = self.content_target_link_pos[reset_mask][
+                :, tracked_foot_indices
+            ]
+        return feet_pos
 
     def _reset_dofs(self, env_ids):
 
@@ -1113,10 +1254,10 @@ class RobotDeepMimic(LeggedRobot):
         return torch.cat((sin_phase, cos_phase), dim=-1)
     
     def _obs_torso_xy_rel(self):
-        torso_pos = self.env_rigid_body_pos[:, self.torso_index]
+        torso_pos, torso_quat = self._get_observation_torso_pose()
         torso_pos_rel = self.target_extra_link_pos[:, self.extra_link_torso_index] - torso_pos
 
-        heading = calc_heading_quat_inv(self.rigid_body_quat[:, self.torso_index])
+        heading = calc_heading_quat_inv(torso_quat)
         obs_torso_pos_rel = quat_rotate(heading, torso_pos_rel)
 
         # obs_root_pos = quat_rotate(heading.unsqueeze(1).repeat(1, K, 1).view(self.num_envs * K, 4), obs_root_pos.view(self.num_envs * K, 3)).view(self.num_envs, K, 3)
@@ -1171,7 +1312,7 @@ class RobotDeepMimic(LeggedRobot):
         return self._validate_obs_tensor(rel_xy.view(-1, 2), 'torso_xy_rel')
 
     def _obs_torso_yaw_rel(self):
-        torso_quat = self.rigid_body_quat[:, self.torso_index]
+        _, torso_quat = self._get_observation_torso_pose()
         target_quat = self.target_extra_link_quat[:, self.extra_link_torso_index]
 
         target_heading = calc_heading(target_quat)
@@ -1238,11 +1379,11 @@ class RobotDeepMimic(LeggedRobot):
         return upper_body_joint_targets
 
     def _obs_torso_xy(self):
-        torso_pos = self.env_rigid_body_pos[:, self.torso_index]
+        torso_pos, _ = self._get_observation_torso_pose()
         return self._validate_obs_tensor(torso_pos[:, :2], 'torso_xy')
     
     def _obs_torso_yaw(self):
-        torso_quat = self.rigid_body_quat[:, self.torso_index]
+        _, torso_quat = self._get_observation_torso_pose()
         return self._validate_obs_tensor(calc_heading(torso_quat).view(-1, 1), 'torso_yaw')
     
 
@@ -1305,12 +1446,18 @@ class RobotDeepMimic(LeggedRobot):
 
         obs_joints = target_motors - self.dof_pos.unsqueeze(1)
 
-        current_tracked_link_pos = self.env_rigid_body_pos[:, self.tracked_body_indices]
+        current_tracked_link_pos = self._get_observation_tracked_link_pos()
         target_link_pos_global = target_link_pos
         obs_link_pos = (target_link_pos_global - current_tracked_link_pos.unsqueeze(1))
 
         # Get heights for all tracked links at once from the multi-link height sensor
         obs_tracked_link_heights = self.get_sensor_data('link_heights')
+        reset_mask = self._reset_observation_mask()
+        if reset_mask.any() and self.content_target_link_pos is not None:
+            obs_tracked_link_heights = obs_tracked_link_heights.clone()
+            obs_tracked_link_heights[reset_mask] = torch.clamp_min(
+                self.content_target_link_pos[reset_mask, :, 2], 0.0
+            )
 
         num_tracked_links = self.cfg.deepmimic.num_tracked_links
 
@@ -1337,19 +1484,30 @@ class RobotDeepMimic(LeggedRobot):
         if self.cfg.deepmimic.contact_names is not None:
             # target_contact = target_contacts[:, 0] # only get the next contact
             contact = self.contact_forces[:, self.feet_indices, 2] > 1.
+            if reset_mask.any() and self.content_target_contacts is not None:
+                contact = contact.clone()
+                contact[reset_mask] = self.content_target_contacts[reset_mask].bool()
 
             contact_changed = contact != self.last_contact_state
             target_changed = self.target_contacts != self.last_target_contact  # Compare with previous target
             current_is_wrong = contact != self.target_contacts
 
             invalid_changes = contact_changed & ~target_changed & current_is_wrong
+            # Contact history is logically binary.  Keep this conversion here
+            # as well as at initialization so restored/legacy state with a
+            # floating dtype cannot break reset-frame indexed assignment.
+            previous_contact = self.last_contact_state.bool()
+            if reset_mask.any():
+                previous_contact = previous_contact.clone()
+                previous_contact[reset_mask] = contact[reset_mask]
+                invalid_changes[reset_mask] = False
 
             obs = torch.cat((
                 obs,
                 contact.float().view(self.num_envs, -1),
                 target_contacts.float().view(self.num_envs, -1),
                 # target_contact.float().view(self.num_envs, -1),
-                self.last_contact_state.float().view(self.num_envs, -1),
+                previous_contact.float().view(self.num_envs, -1),
                 invalid_changes.float().view(self.num_envs, -1),
             ), dim=-1)
             
@@ -1366,7 +1524,19 @@ class RobotDeepMimic(LeggedRobot):
         if self.style_replay_data_loader is None:
             return self._obs_deepmimic()
         state = self.style_replay_data_loader.get_next_data(K=self.cfg.deepmimic.num_next_obs)
-        return self._build_deepmimic_obs_from_state(state, use_style_state=True)
+        # Style is a target/reference condition, not an error relative to the
+        # current robot.  Keeping it canonical prevents robot state (including
+        # reset transients) and content-tracking error from leaking into G's
+        # style input.  This is the same representation used by real anchors.
+        return self._build_auxiliary_reference_obs_from_fields(
+            state.root_pos,
+            state.root_quat,
+            state.motors,
+            state.link_pos,
+            state.link_vels,
+            state.contacts,
+            "style_deepmimic_reference",
+        )
     
     def _get_noise_scale_vec_lin_ang_vel(self, obs):
         # these are effectively commands but we want to noise them for robustness

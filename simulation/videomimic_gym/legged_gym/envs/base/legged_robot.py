@@ -223,6 +223,39 @@ class LeggedRobot(BaseTask):
 
         self.update_visualization()
 
+    def _refresh_state_after_reset(self, env_ids):
+        """Synchronize simulator-backed state tensors after indexed resets.
+
+        ``_reset_dofs`` and ``_reset_root_states`` write the new state into the
+        simulator, but the acquired rigid-body tensor still describes the last
+        simulated frame until it is refreshed.  Observations are built before
+        the next physics step, so using that stale tensor mixes the new replay
+        target with the pre-reset robot pose.
+        """
+        if len(env_ids) == 0:
+            return
+
+        self.gym.refresh_actor_root_state_tensor(self.sim)
+        self.gym.refresh_dof_state_tensor(self.sim)
+        self.gym.refresh_rigid_body_state_tensor(self.sim)
+        self.gym.refresh_net_contact_force_tensor(self.sim)
+
+        # These buffers are derived rather than direct views of simulator state.
+        # Refresh only reset environments so the remaining environments retain
+        # the values computed at the beginning of post_physics_step().
+        self.base_pos[env_ids] = self.root_states[env_ids, 0:3]
+        self.base_quat[env_ids] = self.root_states[env_ids, 3:7]
+        self.rpy[env_ids] = get_euler_xyz_in_tensor(self.root_states[env_ids, 3:7])
+        self.base_lin_vel[env_ids] = quat_rotate_inverse(
+            self.root_states[env_ids, 3:7], self.root_states[env_ids, 7:10]
+        )
+        self.base_ang_vel[env_ids] = quat_rotate_inverse(
+            self.root_states[env_ids, 3:7], self.root_states[env_ids, 10:13]
+        )
+        self.projected_gravity[env_ids] = quat_rotate_inverse(
+            self.root_states[env_ids, 3:7], self.gravity_vec[env_ids]
+        )
+
     def update_visualization(self):
         """Update visualization elements like ray visualizations, contact forces, etc."""
         # Update viser visualization if enabled
@@ -293,6 +326,11 @@ class LeggedRobot(BaseTask):
         
         for sensor_name, sensor in self.sensors.items():
             sensor.reset(env_ids)
+
+        # State setters above do not automatically update acquired rigid-body
+        # tensors.  Observations are computed immediately after reset, so refresh
+        # them here instead of waiting for the next physics step.
+        self._refresh_state_after_reset(env_ids)
 
     def _fill_episode_diagnostics(self, env_ids):
         """Add subclass-specific episode diagnostics before reset buffers are cleared."""
