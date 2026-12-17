@@ -1054,7 +1054,30 @@ class ActorCritic(nn.Module):
             valid_pairs[source_index] = True
         return pair_indices, valid_pairs
 
-    def compute_style_auxiliary_losses(self, observations, contrastive_margin=0.2):
+    def compute_style_auxiliary_losses(
+        self,
+        observations,
+        contrastive_temperature=0.1,
+        contrastive_anchor_margin=0.2,
+        contrastive_target_attraction_coef=0.0,
+        contrastive_residual_norm_coef=0.0,
+        reference_supcon_coef=0.0,
+        motion_residual_contrastive_temperature=0.1,
+        motion_residual_positive_distance_coef=0.1,
+        motion_residual_target_attraction_coef=0.0,
+        motion_residual_anchor_margin_coef=0.0,
+        motion_residual_anchor_margin=0.2,
+        motion_residual_norm_coef=0.0,
+        compute_motion_residual_contrastive=False,
+        motion_residual_batch_size=1024,
+        action_reconstruction_teacher=None,
+        compute_reconstruction=True,
+        compute_cycle_content=True,
+        compute_cycle_style=True,
+        compute_latent_contrastive=True,
+        compute_style_consistency=True,
+        compute_latent_discriminator=True,
+    ):
         if not self.use_style_stream:
             return {}
 
@@ -1062,6 +1085,18 @@ class ActorCritic(nn.Module):
         style_obs = {k: v for k, v in observations.items() if k.startswith("style_")}
         if len(content_obs) == 0 or len(style_obs) == 0:
             return {}
+
+        # Auxiliary batches also carry the canonical tensor as a separate field
+        # for monitoring.  Substitute it explicitly so G's style condition and
+        # its real-style anchor cannot diverge if a caller supplies a legacy
+        # robot-relative ``style_deepmimic`` tensor.
+        reference_style_observation = observations.get("style_reference_deepmimic")
+        if (
+            reference_style_observation is not None
+            and "style_deepmimic" in style_obs
+        ):
+            style_obs = dict(style_obs)
+            style_obs["style_deepmimic"] = reference_style_observation
 
         content_feat, _ = self._encode_stream(
             self.actor_stream_modules,
@@ -1080,6 +1115,9 @@ class ActorCritic(nn.Module):
         if content_feat is None or style_feat is None:
             return {}
 
+        # G and the real-style anchor now share the same reference-only encoding.
+        anchor_style_feat = style_feat
+
         backbone_key = "actor_content_backbone"
         if backbone_key not in self.actor_stream_modules:
             backbone_key = "actor_style_backbone"
@@ -1092,6 +1130,32 @@ class ActorCritic(nn.Module):
 
         content_target = content_feat.detach()
         style_target = style_feat.detach()
+        anchor_style_target = anchor_style_feat.detach()
+
+        reset_samples = observations.get("monitor_just_reset")
+        if reset_samples is None:
+            loss_valid_mask = torch.ones(
+                content_target.shape[0], dtype=torch.bool, device=content_target.device
+            )
+        else:
+            loss_valid_mask = ~reset_samples.bool().reshape(-1)
+            if loss_valid_mask.shape[0] != content_target.shape[0]:
+                raise ValueError(
+                    "monitor_just_reset batch size does not match style features"
+                )
+
+        def masked_sample_mean(value):
+            if value.ndim > 1:
+                value = value.reshape(value.shape[0], -1).mean(dim=-1)
+            valid = loss_valid_mask & torch.isfinite(value)
+            if valid.any():
+                return value[valid].mean()
+            # Preserve a differentiable zero if an unusually small minibatch
+            # consists entirely of reset transitions.
+            return value.sum() * 0.0
+
+        def masked_feature_mse(lhs, rhs):
+            return masked_sample_mean((lhs - rhs).pow(2))
 
         def generate_feature(cnt, sty):
             return backbone.generate_feature(
@@ -1102,9 +1166,15 @@ class ActorCritic(nn.Module):
             )
 
         generated_feature = generate_feature(content_target, style_target)
-        reconstruction_feature = generate_feature(content_target, content_target)
-        cycle_content_feature = generate_feature(generated_feature, content_target)
-        cycle_style_feature = generate_feature(style_target, generated_feature)
+        reconstruction_feature = (
+            generate_feature(content_target, content_target) if compute_reconstruction else None
+        )
+        cycle_content_feature = (
+            generate_feature(generated_feature, content_target) if compute_cycle_content else None
+        )
+        cycle_style_feature = (
+            generate_feature(style_target, generated_feature) if compute_cycle_style else None
+        )
         style_consistency_loss = generated_feature.new_zeros(())
         style_contrastive_loss = generated_feature.new_zeros(())
         eps = 1e-6
@@ -1116,62 +1186,158 @@ class ActorCritic(nn.Module):
         latent_norm_log_ratio = torch.log(
             generated_latent_rms / target_latent_rms.detach().clamp_min(eps)
         )
-        style_norm_anchor_loss = latent_norm_log_ratio.pow(2).mean()
+        style_norm_anchor_loss = masked_sample_mean(latent_norm_log_ratio.pow(2))
+
+        def add_latent_health_stats(stats, prefix, feature, rms):
+            stats.update({
+                f"{prefix}_latent_rms_p99": torch.quantile(rms.detach(), 0.99),
+                f"{prefix}_latent_nonfinite_fraction": (
+                    ~torch.isfinite(feature.detach())
+                ).float().mean(),
+            })
+
         consistency_stats = {
-            "style_consistency_mean": generated_feature.new_zeros(()),
-            "style_consistency_median": generated_feature.new_zeros(()),
-            "style_consistency_p90": generated_feature.new_zeros(()),
-            "style_consistency_max": generated_feature.new_zeros(()),
-            "style_consistency_normalized": generated_feature.new_zeros(()),
-            "style_consistency_pair_fraction": generated_feature.new_zeros(()),
-            "style_consistency_distinct_reference_fraction": generated_feature.new_zeros(()),
+            "style_auxiliary_valid_fraction": loss_valid_mask.float().mean(),
             "style_contrastive_loss": generated_feature.new_zeros(()),
             "style_contrastive_active_fraction": generated_feature.new_zeros(()),
             "style_contrastive_pair_fraction": generated_feature.new_zeros(()),
+            "style_contrastive_infonce": generated_feature.new_zeros(()),
+            "style_contrastive_positive_loss": generated_feature.new_zeros(()),
+            "style_contrastive_generated_anchor_loss": generated_feature.new_zeros(()),
+            "style_contrastive_generated_anchor_accuracy": generated_feature.new_zeros(()),
+            "style_contrastive_residual_prototype_loss": generated_feature.new_zeros(()),
+            "style_contrastive_residual_prototype_accuracy": generated_feature.new_zeros(()),
+            "style_contrastive_target_anchor_margin_loss": generated_feature.new_zeros(()),
+            "style_contrastive_target_anchor_similarity": generated_feature.new_zeros(()),
+            "style_contrastive_max_wrong_anchor_similarity": generated_feature.new_zeros(()),
+            "style_contrastive_target_wrong_anchor_margin": generated_feature.new_zeros(()),
+            "style_contrastive_target_anchor_attraction_loss": generated_feature.new_zeros(()),
+            "style_contrastive_weighted_target_anchor_attraction_loss": generated_feature.new_zeros(()),
+            "style_contrastive_residual_norm_ratio_loss": generated_feature.new_zeros(()),
+            "style_contrastive_weighted_residual_norm_ratio_loss": generated_feature.new_zeros(()),
+            "style_contrastive_generated_to_real_residual_norm_ratio": generated_feature.new_zeros(()),
+            "style_reference_supcon_loss": generated_feature.new_zeros(()),
+            "style_reference_weighted_supcon_loss": generated_feature.new_zeros(()),
+            "style_reference_supcon_accuracy": generated_feature.new_zeros(()),
+            "style_reference_supcon_pair_fraction": generated_feature.new_zeros(()),
+            "motion_residual_contrastive_loss": generated_feature.new_zeros(()),
+            "motion_residual_contrastive_infonce": generated_feature.new_zeros(()),
+            "motion_residual_positive_distance": generated_feature.new_zeros(()),
+            "motion_residual_contrastive_accuracy": generated_feature.new_zeros(()),
+            "motion_residual_target_wrong_margin": generated_feature.new_zeros(()),
+            "motion_residual_pair_fraction": generated_feature.new_zeros(()),
+            "motion_residual_rms": generated_feature.new_zeros(()),
+            "style_anchor_real_loo_loss": generated_feature.new_zeros(()),
+            "style_anchor_real_loo_accuracy": generated_feature.new_zeros(()),
+            "style_anchor_real_loo_valid_fraction": generated_feature.new_zeros(()),
+            "style_anchor_reference_loo_loss": generated_feature.new_zeros(()),
+            "style_anchor_reference_loo_accuracy": generated_feature.new_zeros(()),
+            "style_anchor_reference_loo_valid_fraction": generated_feature.new_zeros(()),
+            "style_anchor_within_class_cosine": generated_feature.new_zeros(()),
+            "style_anchor_max_interclass_cosine": generated_feature.new_zeros(()),
+            "style_anchor_chance_accuracy": generated_feature.new_zeros(()),
+            "style_anchor_min_clips_per_class": generated_feature.new_zeros(()),
+            "style_anchor_channel_scale_p50": generated_feature.new_zeros(()),
+            "style_anchor_channel_scale_p99": generated_feature.new_zeros(()),
+            "style_anchor_channel_scale_max": generated_feature.new_zeros(()),
+            "style_anchor_reference_only_fraction": generated_feature.new_zeros(()),
             "style_positive_cosine_distance": generated_feature.new_zeros(()),
             "style_negative_cosine_distance": generated_feature.new_zeros(()),
-            "generated_latent_rms": generated_latent_rms.detach().mean(),
-            "generated_latent_rms_p90": torch.quantile(generated_latent_rms.detach(), 0.9),
-            "generated_latent_rms_max": generated_latent_rms.detach().max(),
-            "content_latent_rms": content_latent_rms.detach().mean(),
-            "real_latent_rms": real_latent_rms.detach().mean(),
+            "feature_content_post_reset_link_position_rms_p99": generated_feature.new_zeros(()),
+            "feature_content_post_reset_link_position_rms_max": generated_feature.new_zeros(()),
             "generated_to_target_latent_rms_ratio": (
                 generated_latent_rms.detach() / target_latent_rms.detach().clamp_min(eps)
             ).mean(),
             "generated_residual_rms": generated_residual.detach().pow(2).mean(dim=-1).sqrt().mean(),
             "style_norm_anchor_loss": style_norm_anchor_loss.detach(),
         }
+        reset_link_rms = observations.get("monitor_content_link_position_rms")
+        if reset_samples is not None and reset_link_rms is not None:
+            reset_link_rms = reset_link_rms.reshape(-1)
+            valid_reset_links = reset_samples.bool().reshape(-1) & torch.isfinite(
+                reset_link_rms
+            )
+            if valid_reset_links.any():
+                reset_values = reset_link_rms[valid_reset_links]
+                consistency_stats.update({
+                    "feature_content_post_reset_link_position_rms_p99": torch.quantile(
+                        reset_values, 0.99
+                    ),
+                    "feature_content_post_reset_link_position_rms_max": reset_values.max(),
+                })
+        add_latent_health_stats(
+            consistency_stats, "generated", generated_feature, generated_latent_rms
+        )
+        add_latent_health_stats(
+            consistency_stats, "content", content_target, content_latent_rms
+        )
+        add_latent_health_stats(
+            consistency_stats, "real", style_target, real_latent_rms
+        )
         style_labels = observations.get("style_label")
         style_content_ids = observations.get("style_content_id")
+        motion_residual_contrastive_loss = generated_feature.new_zeros(())
+        latent_real_style_residual = torch.zeros_like(style_target)
+        latent_reference_center = torch.zeros_like(style_target[0])
+        latent_reference_class_fraction = generated_feature.new_zeros(())
+        # Both latent D and contrastive residual-norm supervision need this target.
         if (
-            style_labels is not None
+            (compute_latent_discriminator or compute_latent_contrastive)
+            and style_labels is not None
+        ):
+            latent_labels = style_labels.long().reshape(-1)
+            valid_reference = (
+                loss_valid_mask
+                & (latent_labels >= 0)
+                & torch.isfinite(style_target).all(dim=-1)
+            )
+            if valid_reference.any():
+                with torch.no_grad():
+                    valid_reference_labels = latent_labels[valid_reference]
+                    reference_labels = torch.unique(valid_reference_labels, sorted=True)
+                    reference_class_means = torch.stack([
+                        style_target[valid_reference & (latent_labels == label)].mean(dim=0)
+                        for label in reference_labels
+                    ])
+                    # Use a class-balanced neutral point so frequent labels do
+                    # not shift every real style residual in the minibatch.
+                    latent_reference_center = reference_class_means.mean(dim=0)
+                    # Preserve each reference sample's within-class variation.
+                    # Only the neutral center is class-balanced; replacing
+                    # samples by their class mean creates a prototype-vs-sample
+                    # shortcut unrelated to real/fake style quality.
+                    latent_real_style_residual[valid_reference] = (
+                        style_target[valid_reference]
+                        - latent_reference_center
+                    )
+                    label_count = observations.get("style_label_count")
+                    if label_count is None:
+                        total_label_count = int(reference_labels.max().item()) + 1
+                    else:
+                        total_label_count = int(label_count.max().item())
+                    latent_reference_class_fraction = generated_feature.new_tensor(
+                        reference_labels.numel() / max(total_label_count, 1)
+                    )
+        if (
+            (compute_latent_contrastive or compute_style_consistency)
+            and style_labels is not None
             and style_content_ids is not None
             and style_target.shape[0] > 1
         ):
+            loss_style_labels = style_labels.long().reshape(-1).clone()
+            loss_style_content_ids = style_content_ids.long().reshape(-1).clone()
+            loss_style_labels[~loss_valid_mask] = -1
+            loss_style_content_ids[~loss_valid_mask] = -1
             consistency_indices, valid_consistency_pairs = self._select_same_style_reference_indices(
-                style_labels,
-                style_content_ids,
-            )
-            contrastive_indices, valid_contrastive_pairs = self._select_different_style_reference_indices(
-                style_labels,
-                style_content_ids,
+                loss_style_labels,
+                loss_style_content_ids,
             )
             with torch.no_grad():
                 generated_with_same_style = generate_feature(
                     content_target,
                     style_target[consistency_indices],
                 )
-                generated_with_different_style = generate_feature(
-                    content_target,
-                    style_target[contrastive_indices],
-                )
             same_style_residual = generated_with_same_style - content_target
-            different_style_residual = generated_with_different_style - content_target
-            consistency_error = F.mse_loss(
-                generated_residual,
-                same_style_residual,
-                reduction="none",
-            ).mean(dim=-1)
             positive_distance = 1.0 - F.cosine_similarity(
                 generated_residual,
                 same_style_residual,
@@ -1179,75 +1345,649 @@ class ActorCritic(nn.Module):
                 eps=eps,
             )
             if valid_consistency_pairs.any():
-                valid_error = consistency_error[valid_consistency_pairs]
                 valid_positive_distance = positive_distance[valid_consistency_pairs]
                 style_consistency_loss = valid_positive_distance.mean()
-                consistency_stats.update({
-                    "style_consistency_mean": valid_error.detach().mean(),
-                    "style_consistency_median": valid_error.detach().median(),
-                    "style_consistency_p90": torch.quantile(valid_error.detach(), 0.9),
-                    "style_consistency_max": valid_error.detach().max(),
-                    "style_consistency_normalized": valid_positive_distance.detach().mean(),
-                    "style_positive_cosine_distance": valid_positive_distance.detach().mean(),
-                    "style_consistency_distinct_reference_fraction": (
-                        torch.unique(consistency_indices[valid_consistency_pairs]).numel()
-                        / valid_consistency_pairs.sum()
-                    ),
-                })
-            consistency_stats["style_consistency_pair_fraction"] = (
-                valid_consistency_pairs.float().mean()
-            )
-            valid_triplets = valid_consistency_pairs & valid_contrastive_pairs
-            if valid_triplets.any():
-                negative_distance = 1.0 - F.cosine_similarity(
-                    generated_residual,
-                    different_style_residual,
+                consistency_stats["style_positive_cosine_distance"] = (
+                    valid_positive_distance.detach().mean()
+                )
+            labels = loss_style_labels
+            valid_labels = (labels >= 0) & torch.isfinite(anchor_style_target).all(dim=-1)
+            unique_labels = torch.unique(labels[valid_labels])
+            if compute_latent_contrastive and unique_labels.numel() > 1:
+                temperature = float(contrastive_temperature)
+                anchor_residual = F.normalize(generated_residual, dim=-1, eps=1e-3)
+                positive_residual = F.normalize(same_style_residual, dim=-1, eps=1e-3)
+                positive_similarity = (anchor_residual * positive_residual).sum(dim=-1)
+                positive_logits = positive_similarity / temperature
+
+                # Every negative uses the same content as its anchor; only the style label changes.
+                negative_logits = []
+                negative_distances = []
+                for label in unique_labels:
+                    negative_mask = valid_consistency_pairs & (labels != label)
+                    logits = positive_logits.new_full(positive_logits.shape, -torch.inf)
+                    if negative_mask.any():
+                        candidates = torch.nonzero(labels == label, as_tuple=False).flatten()
+                        reference_index = candidates[torch.randint(candidates.numel(), (), device=labels.device)]
+                        with torch.no_grad():
+                            negative_feature = generate_feature(
+                                content_target[negative_mask],
+                                style_target[reference_index].expand(negative_mask.sum(), -1),
+                            )
+                            negative_residual = F.normalize(
+                                negative_feature - content_target[negative_mask], dim=-1, eps=1e-3
+                            )
+                        similarity = (anchor_residual[negative_mask] * negative_residual).sum(dim=-1)
+                        logits = logits.index_put((negative_mask,), similarity / temperature)
+                        negative_distances.append((1.0 - similarity.detach()).mean())
+                    negative_logits.append(logits)
+
+                valid_contrastive_pairs = valid_consistency_pairs & valid_labels
+                if valid_contrastive_pairs.any():
+                    negatives = torch.stack(negative_logits, dim=1)[valid_contrastive_pairs]
+                    positives = positive_logits[valid_contrastive_pairs]
+                    residual_infonce = (
+                        torch.logsumexp(torch.cat((positives.unsqueeze(1), negatives), dim=1), dim=1)
+                        - positives
+                    ).mean()
+                    positive_loss = positive_distance[valid_contrastive_pairs].mean()
+                    style_contrastive_loss = residual_infonce + positive_loss
+                    consistency_stats.update({
+                        "style_contrastive_infonce": residual_infonce.detach(),
+                        "style_contrastive_positive_loss": positive_loss.detach(),
+                        "style_contrastive_active_fraction": (
+                            negatives.detach().max(dim=1).values >= positives.detach()
+                        ).float().mean(),
+                        "style_contrastive_pair_fraction": valid_contrastive_pairs.float().mean(),
+                        "style_negative_cosine_distance": torch.stack(negative_distances).mean(),
+                    })
+
+                # Build robust real-style anchors in a shared comparison space. Channel-wise
+                # robust scaling prevents a few mixed-unit observation channels from dominating;
+                # sample and per-clip normalization gives every clip equal class-center weight.
+                with torch.no_grad():
+                    valid_real = anchor_style_target[valid_labels]
+                    channel_center = valid_real.median(dim=0).values
+                    centered_real = anchor_style_target - channel_center
+                    centered_valid_real = centered_real[valid_labels]
+                    mad_scale = centered_valid_real.abs().median(dim=0).values * 1.4826
+                    rms_scale = centered_valid_real.pow(2).mean(dim=0).sqrt()
+                    channel_scale = torch.where(mad_scale > 1e-3, mad_scale, rms_scale)
+                    channel_scale = channel_scale.clamp_min(1e-3)
+                    real_unit = F.normalize(
+                        centered_real / channel_scale, dim=-1, eps=1e-3
+                    )
+
+                    style_clip_indices = observations.get("style_clip_index")
+                    if style_clip_indices is None:
+                        style_clip_indices = torch.arange(
+                            labels.shape[0], device=labels.device
+                        )
+                    style_clip_indices = style_clip_indices.long().reshape(-1)
+
+                    valid_indices = torch.nonzero(valid_labels, as_tuple=False).flatten()
+                    valid_clip_ids, sample_clip_indices = torch.unique(
+                        style_clip_indices[valid_labels],
+                        sorted=True,
+                        return_inverse=True,
+                    )
+                    num_valid_clips = valid_clip_ids.numel()
+                    clip_sums = real_unit.new_zeros(num_valid_clips, real_unit.shape[-1])
+                    clip_sums.index_add_(0, sample_clip_indices, real_unit[valid_labels])
+                    clip_counts = torch.bincount(
+                        sample_clip_indices, minlength=num_valid_clips
+                    ).to(real_unit.dtype)
+                    clip_centers = F.normalize(
+                        clip_sums / clip_counts.unsqueeze(1), dim=-1, eps=1e-3
+                    )
+
+                    # A replay clip has exactly one filename-derived style label.
+                    clip_label_sums = labels.new_zeros(num_valid_clips)
+                    clip_label_sums.index_add_(
+                        0, sample_clip_indices, labels[valid_labels]
+                    )
+                    clip_labels = clip_label_sums // clip_counts.long()
+                    clip_class_indices = torch.searchsorted(unique_labels, clip_labels)
+                    class_clip_sums = real_unit.new_zeros(
+                        unique_labels.numel(), real_unit.shape[-1]
+                    )
+                    class_clip_sums.index_add_(0, clip_class_indices, clip_centers)
+                    class_clip_counts = torch.bincount(
+                        clip_class_indices, minlength=unique_labels.numel()
+                    )
+                    real_centers = F.normalize(class_clip_sums, dim=-1, eps=1e-3)
+
+                    real_targets = torch.searchsorted(unique_labels, labels[valid_labels])
+                    real_validation_logits = real_unit[valid_labels] @ real_centers.T / temperature
+                    real_loo_valid = class_clip_counts[real_targets] > 1
+                    loo_centers = F.normalize(
+                        class_clip_sums[real_targets] - clip_centers[sample_clip_indices],
+                        dim=-1,
+                        eps=1e-3,
+                    )
+                    real_positive_cosine = (
+                        real_unit[valid_indices] * loo_centers
+                    ).sum(dim=-1)
+                    valid_rows = torch.nonzero(real_loo_valid, as_tuple=False).flatten()
+                    real_validation_logits[
+                        valid_rows, real_targets[valid_rows]
+                    ] = real_positive_cosine[valid_rows] / temperature
+
+                # Train the online reference-only style encoder independently.
+                # Center/scale and class anchors remain stop-gradient targets;
+                # only style_feat and its sampled reference pairs are online.
+                reference_supcon_loss = generated_feature.new_zeros(())
+                reference_supcon_accuracy = generated_feature.new_zeros(())
+                reference_supcon_pair_fraction = generated_feature.new_zeros(())
+                valid_reference_pairs = valid_consistency_pairs & valid_labels
+                # Disabled SupCon keeps zero metrics and skips reference-pair computation.
+                if reference_supcon_coef != 0.0 and valid_reference_pairs.any():
+                    online_reference_unit = F.normalize(
+                        (style_feat - channel_center) / channel_scale,
+                        dim=-1,
+                        eps=1e-3,
+                    )
+                    reference_positive_similarity = (
+                        online_reference_unit
+                        * online_reference_unit[consistency_indices]
+                    ).sum(dim=-1)
+                    reference_positive_logits = (
+                        reference_positive_similarity / temperature
+                    )
+                    reference_negative_logits = []
+                    for label in unique_labels:
+                        negative_mask = valid_reference_pairs & (labels != label)
+                        logits = reference_positive_logits.new_full(
+                            reference_positive_logits.shape, -torch.inf
+                        )
+                        if negative_mask.any():
+                            candidates = torch.nonzero(
+                                labels == label, as_tuple=False
+                            ).flatten()
+                            reference_index = candidates[
+                                torch.randint(
+                                    candidates.numel(), (), device=labels.device
+                                )
+                            ]
+                            similarity = (
+                                online_reference_unit[negative_mask]
+                                * online_reference_unit[reference_index]
+                            ).sum(dim=-1)
+                            logits = logits.index_put(
+                                (negative_mask,), similarity / temperature
+                            )
+                        reference_negative_logits.append(logits)
+                    reference_negatives = torch.stack(
+                        reference_negative_logits, dim=1
+                    )[valid_reference_pairs]
+                    reference_positives = reference_positive_logits[
+                        valid_reference_pairs
+                    ]
+                    reference_supcon_loss = (
+                        torch.logsumexp(
+                            torch.cat(
+                                (
+                                    reference_positives.unsqueeze(1),
+                                    reference_negatives,
+                                ),
+                                dim=1,
+                            ),
+                            dim=1,
+                        )
+                        - reference_positives
+                    ).mean()
+                    reference_supcon_accuracy = (
+                        reference_positives.detach()
+                        > reference_negatives.detach().max(dim=1).values
+                    ).float().mean()
+                    reference_supcon_pair_fraction = (
+                        valid_reference_pairs.float().mean()
+                    )
+
+                # Classify the style delta itself.  Using the full generated
+                # feature lets the content component satisfy the prototype
+                # objective while the residual remains style-invariant.
+                generated_residual_comparison = F.normalize(
+                    generated_residual / channel_scale,
                     dim=-1,
-                    eps=eps,
+                    eps=1e-3,
                 )
-                triplet_loss = F.relu(
-                    positive_distance[valid_triplets]
-                    - negative_distance[valid_triplets]
-                    + float(contrastive_margin)
+                residual_prototype_logits = (
+                    generated_residual_comparison[valid_labels]
+                    @ real_centers.T
+                    / temperature
                 )
-                style_contrastive_loss = triplet_loss.mean()
+                residual_prototype_loss = F.cross_entropy(
+                    residual_prototype_logits, real_targets
+                )
+                target_anchor_similarity = (
+                    generated_residual_comparison[valid_labels]
+                    * real_centers[real_targets]
+                ).sum(dim=-1)
+                target_anchor_mask = F.one_hot(
+                    real_targets, num_classes=unique_labels.numel()
+                ).bool()
+                max_wrong_anchor_similarity = (
+                    generated_residual_comparison[valid_labels] @ real_centers.T
+                ).masked_fill(target_anchor_mask, -torch.inf).max(dim=1).values
+                target_wrong_anchor_margin = (
+                    target_anchor_similarity - max_wrong_anchor_similarity
+                )
+                target_anchor_margin_loss = F.relu(
+                    float(contrastive_anchor_margin) - target_wrong_anchor_margin
+                ).mean()
+                target_anchor_attraction_loss = (
+                    1.0 - target_anchor_similarity
+                ).mean()
+                generated_residual_norm = generated_residual[valid_labels].pow(2).mean(
+                    dim=-1
+                ).add(eps).sqrt()
+                real_style_residual_norm = latent_real_style_residual[
+                    valid_labels
+                ].detach().pow(2).mean(dim=-1).add(eps).sqrt()
+                residual_norm_log_ratio = torch.log(
+                    generated_residual_norm
+                    / real_style_residual_norm.clamp_min(eps)
+                )
+                residual_norm_ratio_loss = F.smooth_l1_loss(
+                    residual_norm_log_ratio,
+                    torch.zeros_like(residual_norm_log_ratio),
+                )
+                generated_anchor_loss = (
+                    residual_prototype_loss
+                    + target_anchor_margin_loss
+                    + float(contrastive_target_attraction_coef)
+                    * target_anchor_attraction_loss
+                    + float(contrastive_residual_norm_coef)
+                    * residual_norm_ratio_loss
+                )
+                style_contrastive_loss = (
+                    style_contrastive_loss
+                    + generated_anchor_loss
+                    + float(reference_supcon_coef) * reference_supcon_loss
+                )
+
+                with torch.no_grad():
+                    if real_loo_valid.any():
+                        real_loo_loss = F.cross_entropy(
+                            real_validation_logits[real_loo_valid],
+                            real_targets[real_loo_valid],
+                        )
+                        real_loo_accuracy = (
+                            real_validation_logits[real_loo_valid].argmax(dim=1)
+                            == real_targets[real_loo_valid]
+                        ).float().mean()
+                        within_class_cosine = real_positive_cosine[real_loo_valid].mean()
+                    else:
+                        real_loo_loss = generated_feature.new_zeros(())
+                        real_loo_accuracy = generated_feature.new_zeros(())
+                        within_class_cosine = generated_feature.new_zeros(())
+                    center_similarity = real_centers @ real_centers.T
+                    center_similarity.fill_diagonal_(-torch.inf)
+                    max_interclass_cosine = center_similarity.max()
                 consistency_stats.update({
                     "style_contrastive_loss": style_contrastive_loss.detach(),
-                    "style_contrastive_active_fraction": (triplet_loss.detach() > 0).float().mean(),
-                    "style_contrastive_pair_fraction": valid_triplets.float().mean(),
-                    "style_negative_cosine_distance": negative_distance[valid_triplets].detach().mean(),
+                    "style_contrastive_generated_anchor_loss": generated_anchor_loss.detach(),
+                    "style_contrastive_generated_anchor_accuracy": (
+                        residual_prototype_logits.detach().argmax(dim=1) == real_targets
+                    ).float().mean(),
+                    "style_contrastive_residual_prototype_loss": (
+                        residual_prototype_loss.detach()
+                    ),
+                    "style_contrastive_residual_prototype_accuracy": (
+                        residual_prototype_logits.detach().argmax(dim=1) == real_targets
+                    ).float().mean(),
+                    "style_contrastive_target_anchor_margin_loss": (
+                        target_anchor_margin_loss.detach()
+                    ),
+                    "style_contrastive_target_anchor_similarity": (
+                        target_anchor_similarity.detach().mean()
+                    ),
+                    "style_contrastive_max_wrong_anchor_similarity": (
+                        max_wrong_anchor_similarity.detach().mean()
+                    ),
+                    "style_contrastive_target_wrong_anchor_margin": (
+                        target_wrong_anchor_margin.detach().mean()
+                    ),
+                    "style_contrastive_target_anchor_attraction_loss": (
+                        target_anchor_attraction_loss.detach()
+                    ),
+                    "style_contrastive_weighted_target_anchor_attraction_loss": (
+                        float(contrastive_target_attraction_coef)
+                        * target_anchor_attraction_loss.detach()
+                    ),
+                    "style_contrastive_residual_norm_ratio_loss": (
+                        residual_norm_ratio_loss.detach()
+                    ),
+                    "style_contrastive_weighted_residual_norm_ratio_loss": (
+                        float(contrastive_residual_norm_coef)
+                        * residual_norm_ratio_loss.detach()
+                    ),
+                    "style_contrastive_generated_to_real_residual_norm_ratio": (
+                        generated_residual_norm.detach()
+                        / real_style_residual_norm
+                    ).mean(),
+                    "style_reference_supcon_loss": reference_supcon_loss.detach(),
+                    "style_reference_weighted_supcon_loss": (
+                        float(reference_supcon_coef)
+                        * reference_supcon_loss.detach()
+                    ),
+                    "style_reference_supcon_accuracy": reference_supcon_accuracy,
+                    "style_reference_supcon_pair_fraction": (
+                        reference_supcon_pair_fraction
+                    ),
+                    "style_anchor_real_loo_loss": real_loo_loss,
+                    "style_anchor_real_loo_accuracy": real_loo_accuracy,
+                    "style_anchor_real_loo_valid_fraction": real_loo_valid.float().mean(),
+                    "style_anchor_reference_loo_loss": real_loo_loss,
+                    "style_anchor_reference_loo_accuracy": real_loo_accuracy,
+                    "style_anchor_reference_loo_valid_fraction": real_loo_valid.float().mean(),
+                    "style_anchor_within_class_cosine": within_class_cosine,
+                    "style_anchor_max_interclass_cosine": max_interclass_cosine,
+                    "style_anchor_chance_accuracy": generated_feature.new_tensor(
+                        1.0 / unique_labels.numel()
+                    ),
+                    "style_anchor_min_clips_per_class": generated_feature.new_tensor(
+                        float(class_clip_counts.min().item())
+                    ),
+                    "style_anchor_channel_scale_p50": torch.quantile(channel_scale, 0.5),
+                    "style_anchor_channel_scale_p99": torch.quantile(channel_scale, 0.99),
+                    "style_anchor_channel_scale_max": channel_scale.max(),
+                    "style_anchor_reference_only_fraction": generated_feature.new_tensor(
+                        float(reference_style_observation is not None)
+                    ),
                 })
 
-        if generated_feature.shape[-1] % backbone.num_parts == 0:
-            generated_style = generated_feature.view(generated_feature.shape[0], backbone.num_parts, -1)
-            style_feature = style_target.view(style_target.shape[0], backbone.num_parts, -1)
-        else:
-            generated_style = generated_feature.unsqueeze(1)
-            style_feature = style_target.unsqueeze(1)
+        action_losses = {}
+        if compute_motion_residual_contrastive or action_reconstruction_teacher is not None:
+            action_losses = self.compute_action_auxiliary_losses(
+                observations,
+                batch_size=motion_residual_batch_size,
+                compute_contrastive=compute_motion_residual_contrastive,
+                temperature=motion_residual_contrastive_temperature,
+                positive_distance_coef=motion_residual_positive_distance_coef,
+                target_attraction_coef=motion_residual_target_attraction_coef,
+                anchor_margin_coef=motion_residual_anchor_margin_coef,
+                anchor_margin=motion_residual_anchor_margin,
+                residual_norm_coef=motion_residual_norm_coef,
+                teacher=action_reconstruction_teacher,
+            )
 
-        generated_style_mean = generated_style.mean(dim=-1)
-        style_mean = style_feature.mean(dim=-1)
-        generated_style_std = generated_style.std(dim=-1, unbiased=False)
-        style_std = style_feature.std(dim=-1, unbiased=False)
-        style_stat_loss = F.mse_loss(generated_style_mean, style_mean) + F.mse_loss(generated_style_std, style_std)
+        style_stat_loss = generated_feature.new_zeros(())
+        if compute_cycle_style:
+            if generated_feature.shape[-1] % backbone.num_parts == 0:
+                generated_style = generated_feature.view(generated_feature.shape[0], backbone.num_parts, -1)
+                style_feature = style_target.view(style_target.shape[0], backbone.num_parts, -1)
+            else:
+                generated_style = generated_feature.unsqueeze(1)
+                style_feature = style_target.unsqueeze(1)
+
+            generated_style_mean = generated_style.mean(dim=-1)
+            style_mean = style_feature.mean(dim=-1)
+            generated_style_std = generated_style.std(dim=-1, unbiased=False)
+            style_std = style_feature.std(dim=-1, unbiased=False)
+            style_stat_loss = masked_feature_mse(
+                generated_style_mean, style_mean
+            ) + masked_feature_mse(generated_style_std, style_std)
 
         return {
-            "recon": F.mse_loss(reconstruction_feature, content_target),
-            "cycle_content": F.mse_loss(cycle_content_feature, content_target),
-            "cycle_style": F.mse_loss(cycle_style_feature, style_target) + style_stat_loss,
+            "recon": masked_feature_mse(reconstruction_feature, content_target) if compute_reconstruction else generated_feature.new_zeros(()),
+            "cycle_content": masked_feature_mse(cycle_content_feature, content_target) if compute_cycle_content else generated_feature.new_zeros(()),
+            "cycle_style": masked_feature_mse(cycle_style_feature, style_target) + style_stat_loss if compute_cycle_style else generated_feature.new_zeros(()),
             "style_consistency": style_consistency_loss,
             "style_contrastive": style_contrastive_loss,
+            "motion_residual_contrastive": motion_residual_contrastive_loss,
             "style_norm_anchor": style_norm_anchor_loss,
-            "latent_generated_feature": generated_feature,
-            "latent_real_style_feature": style_target,
-            "latent_style_label": None if style_labels is None else style_labels.long().reshape(-1),
+            "latent_generated_style_residual": generated_residual[loss_valid_mask],
+            "latent_real_style_residual": latent_real_style_residual[loss_valid_mask],
+            "latent_d_generated_style_residual_rms": (
+                masked_sample_mean(generated_residual.detach().pow(2)).sqrt()
+            ),
+            "latent_d_real_style_residual_rms": (
+                masked_sample_mean(
+                    latent_real_style_residual.detach().pow(2)
+                ).sqrt()
+            ),
+            "latent_d_reference_center_rms": (
+                latent_reference_center.detach().pow(2).mean().sqrt()
+            ),
+            "latent_d_reference_class_fraction": latent_reference_class_fraction,
+            "latent_style_label": (
+                None
+                if style_labels is None
+                else style_labels.long().reshape(-1)[loss_valid_mask]
+            ),
             **consistency_stats,
+            **action_losses,
         }
 
     def _make_zero_stream_feature(self, reference_tensor: torch.Tensor, feature_dim: int, fallback_parameter: Optional[torch.Tensor] = None):
         if fallback_parameter is None:
             return reference_tensor.new_zeros(reference_tensor.shape[0], feature_dim)
         return fallback_parameter.unsqueeze(0).expand(reference_tensor.shape[0], -1)
+
+    @staticmethod
+    def _sample_style_anchors(labels, valid, batch_size):
+        """Sample without replacement, giving each available style equal priority."""
+        groups, priorities = [], []
+        unique_labels = torch.unique(labels[valid])
+        unique_labels = unique_labels[torch.randperm(unique_labels.numel(), device=labels.device)]
+        for order, label in enumerate(unique_labels):
+            indices = torch.nonzero(valid & (labels == label), as_tuple=False).flatten()
+            indices = indices[torch.randperm(indices.numel(), device=labels.device)]
+            groups.append(indices)
+            priorities.append(torch.arange(indices.numel(), device=labels.device) * unique_labels.numel() + order)
+        if not groups:
+            return labels.new_empty(0)
+        indices = torch.cat(groups)
+        return indices[torch.cat(priorities).argsort()[:batch_size]]
+
+    def compute_action_auxiliary_losses(
+        self, observations, batch_size=1024, compute_contrastive=True,
+        temperature=0.1, positive_distance_coef=0.1, teacher=None,
+        target_attraction_coef=0.0, anchor_margin_coef=0.0,
+        anchor_margin=0.2, residual_norm_coef=0.0,
+    ):
+        """Action identity reconstruction and residual contrast on a bounded batch.
+
+        Anchor state/content stays fixed across all four forwards. References are
+        drawn from the entire valid minibatch, not just the sampled anchors.
+        The frozen teacher sees the same state/content and self-style condition.
+        """
+        if batch_size <= 0 or temperature <= 0:
+            raise ValueError("Action auxiliary batch size and temperature must be positive")
+        content = observations["content_deepmimic"]
+        reference = observations.get("content_reference_deepmimic", content)
+        style = observations.get("style_reference_deepmimic", observations["style_deepmimic"])
+        if content.shape != reference.shape or content.shape != style.shape:
+            raise ValueError("Action auxiliary content/style reference shapes must match")
+        zero = content.new_zeros(())
+        result = {name: zero for name in (
+            "action_reconstruction", "action_reconstruction_anchor_count",
+            "motion_residual_contrastive", "motion_residual_contrastive_loss",
+            "motion_residual_contrastive_infonce", "motion_residual_positive_distance",
+            "motion_residual_contrastive_accuracy", "motion_residual_target_wrong_margin",
+            "motion_residual_pair_fraction", "motion_residual_rms",
+            "motion_residual_anchor_count",
+        )}
+        n = content.shape[0]
+        valid = ~observations.get("monitor_just_reset", torch.zeros(n, device=content.device, dtype=torch.bool)).bool().reshape(-1)
+        labels = observations.get("style_label", torch.zeros(n, device=content.device, dtype=torch.long)).long().reshape(-1)
+        valid = valid & (labels >= 0)
+        anchors = self._sample_style_anchors(labels, valid, batch_size)
+        if anchors.numel() == 0:
+            return result
+
+        def select(indices):
+            return {key: value[indices] if torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == n else value
+                    for key, value in observations.items()}
+
+        anchor_obs = select(anchors)
+        anchor_obs["style_deepmimic"] = style[anchors]
+        baseline_obs = dict(anchor_obs)
+        baseline_obs["style_deepmimic"] = reference[anchors]
+        baseline_obs["style_reference_deepmimic"] = reference[anchors]
+
+        def actions(model, obs):
+            features, _ = model._fuse_actor_features(obs)
+            return model.actor(features)
+
+        # Reuse this differentiable baseline for reconstruction and all residuals.
+        baseline_actions = actions(self, baseline_obs)
+        if teacher is not None:
+            with torch.no_grad():
+                teacher_obs = dict(baseline_obs)
+                teacher_obs["style_deepmimic"] = content[anchors]
+                teacher_obs["style_reference_deepmimic"] = content[anchors]
+                target_actions = actions(teacher, teacher_obs)
+            result["action_reconstruction"] = F.mse_loss(baseline_actions, target_actions)
+            result["action_reconstruction_anchor_count"] = zero.new_tensor(anchors.numel())
+
+        if not compute_contrastive or "style_label" not in observations or "style_content_id" not in observations:
+            return result
+        content_ids = observations["style_content_id"].long().reshape(-1)
+        pool_valid = valid & (content_ids >= 0)
+        same_content = content_ids[anchors, None] == content_ids[None, :]
+        same_style = labels[anchors, None] == labels[None, :]
+        positives = pool_valid[None, :] & same_style & ~same_content
+        negatives = pool_valid[None, :] & ~same_style
+        preferred_negatives = negatives & same_content
+        negatives = torch.where(preferred_negatives.any(dim=1, keepdim=True), preferred_negatives, negatives)
+        paired = positives.any(dim=1) & negatives.any(dim=1) & (content_ids[anchors] >= 0)
+        result["motion_residual_pair_fraction"] = paired.float().mean()
+        result["motion_residual_anchor_count"] = paired.sum().to(content.dtype)
+        if not paired.any():
+            return result
+        positive_indices = torch.multinomial(positives[paired].float(), 1).squeeze(1)
+        negative_indices = torch.multinomial(negatives[paired].float(), 1).squeeze(1)
+        paired_anchors = anchors[paired]
+        base_obs = select(paired_anchors)
+        base_obs["style_deepmimic"] = style[paired_anchors]
+
+        def replace_style(indices):
+            obs = dict(base_obs)
+            for key, value in observations.items():
+                if key.startswith("style_") and torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == n:
+                    obs[key] = value[indices]
+            obs["style_deepmimic"] = style[indices]
+            return obs
+
+        baseline = baseline_actions[paired]
+        residual = actions(self, base_obs) - baseline
+        positive = actions(self, replace_style(positive_indices)) - baseline
+        negative = actions(self, replace_style(negative_indices)) - baseline
+        unit = F.normalize(residual, dim=-1, eps=1e-4)
+        positive_similarity = (unit * F.normalize(positive, dim=-1, eps=1e-4)).sum(dim=-1)
+        negative_similarity = (unit * F.normalize(negative, dim=-1, eps=1e-4)).sum(dim=-1)
+        logits = torch.stack((positive_similarity, negative_similarity), dim=1) / temperature
+        infonce = F.cross_entropy(logits, torch.zeros(logits.shape[0], device=logits.device, dtype=torch.long))
+        distance = F.smooth_l1_loss(residual, positive)
+        loss = infonce + positive_distance_coef * distance
+        if target_attraction_coef or anchor_margin_coef or residual_norm_coef:
+            anchor_losses = self._motion_reference_anchor_losses(
+                residual, labels[paired_anchors], observations, valid, anchor_margin
+            )
+            loss = (
+                loss + target_attraction_coef * anchor_losses['target_attraction']
+                + anchor_margin_coef * anchor_losses['anchor_margin']
+                + residual_norm_coef * anchor_losses['residual_norm']
+            )
+            result.update({
+                'motion_reference_' + key: value.detach()
+                for key, value in anchor_losses.items()
+            })
+        result.update({
+            "motion_residual_contrastive": loss,
+            "motion_residual_contrastive_loss": loss.detach(),
+            "motion_residual_contrastive_infonce": infonce.detach(),
+            "motion_residual_positive_distance": distance.detach(),
+            "motion_residual_contrastive_accuracy": (positive_similarity > negative_similarity).float().mean().detach(),
+            "motion_residual_target_wrong_margin": (positive_similarity - negative_similarity).mean().detach(),
+            "motion_residual_rms": residual.detach().square().mean(dim=-1).sqrt().mean(),
+        })
+        return result
+
+    @staticmethod
+    def _motion_reference_anchor_losses(residual, target_labels, observations, valid, margin):
+        """Clip-balanced real joint-target anchors; all reference statistics stop-gradient.
+
+        Subtract a class-balanced neutral pose, then compare directions and RMS
+        in action units. Class RMS averages per-clip second moments, retaining
+        motion amplitude even when opposite phases cancel in a mean pose.
+        Degenerate class directions and classes absent from the batch are masked.
+        """
+        zero = residual.sum() * 0.0
+        result = {key: zero for key in (
+            'target_attraction', 'anchor_margin', 'residual_norm',
+            'accuracy', 'target_wrong_margin', 'generated_to_real_norm_ratio',
+            'valid_fraction', 'real_rms',
+        )}
+        reference = observations.get('style_reference_joint_targets')
+        if reference is None:
+            raise ValueError('Motion anchors require style_reference_joint_targets from P control')
+        labels = observations['style_label'].long().reshape(-1)
+        clips = observations.get('style_clip_index')
+        if clips is None:
+            raise ValueError('Motion anchors require style_clip_index for clip balancing')
+        clips = clips.long().reshape(-1)
+        if reference.shape != (labels.numel(), residual.shape[-1]):
+            raise ValueError('Motion reference joint targets must match batch size and action dimension')
+        with torch.no_grad():
+            reference = reference.detach()
+            mask = valid & (labels >= 0) & (clips >= 0) & torch.isfinite(reference).all(-1)
+            classes = torch.unique(labels[mask], sorted=True)
+            if classes.numel() < 2:
+                return result
+            # Group by (style, clip) so repeated frames cannot overweight a clip.
+            pairs, inverse = torch.unique(
+                torch.stack((labels[mask], clips[mask]), dim=1), dim=0, return_inverse=True
+            )
+            counts = torch.bincount(inverse).to(reference.dtype)
+            clip_means = reference.new_zeros(pairs.shape[0], reference.shape[-1])
+            clip_means.index_add_(0, inverse, reference[mask])
+            clip_means /= counts[:, None]
+            class_means = torch.stack([
+                clip_means[pairs[:, 0] == label].mean(0) for label in classes
+            ])
+            center = class_means.mean(0)
+            directions = class_means - center
+            direction_valid = directions.norm(dim=-1) > 1e-4
+            if direction_valid.sum() < 2:
+                return result
+            clip_energy = reference.new_zeros(pairs.shape[0])
+            clip_energy.index_add_(0, inverse, (reference[mask] - center).square().mean(-1))
+            clip_energy /= counts
+            class_rms = torch.stack([
+                clip_energy[pairs[:, 0] == label].mean().sqrt() for label in classes
+            ])
+            classes = classes[direction_valid]
+            class_rms = class_rms[direction_valid].clamp_min(1e-4)
+            directions = F.normalize(directions[direction_valid], dim=-1)
+            matches = target_labels[:, None] == classes[None, :]
+            usable = matches.any(-1)
+            if not usable.any():
+                return result
+            targets = matches[usable].long().argmax(-1)
+        generated = residual[usable]
+        similarities = F.normalize(generated, dim=-1, eps=1e-4) @ directions.T
+        target_similarity = similarities.gather(1, targets[:, None]).squeeze(1)
+        wrong_similarity = similarities.masked_fill(
+            F.one_hot(targets, classes.numel()).bool(), -torch.inf
+        ).max(-1).values
+        target_wrong_margin = target_similarity - wrong_similarity
+        rms = generated.square().mean(-1).add(1e-8).sqrt()
+        ratio = rms / class_rms[targets]
+        result.update({
+            'target_attraction': (1.0 - target_similarity).mean(),
+            'anchor_margin': F.relu(margin - target_wrong_margin).mean(),
+            'residual_norm': F.smooth_l1_loss(ratio.log(), torch.zeros_like(ratio)),
+            'accuracy': (similarities.argmax(-1) == targets).float().mean(),
+            'target_wrong_margin': target_wrong_margin.mean(),
+            'generated_to_real_norm_ratio': ratio.mean(),
+            'valid_fraction': usable.float().mean(),
+            'real_rms': class_rms[targets].mean(),
+        })
+        return result
 
     def _fuse_actor_features(self, observations):
         features = []
@@ -1357,6 +2097,7 @@ class ActorCritic(nn.Module):
             value
             for key, value in observations.items()
             if key.startswith("style_")
+            and key != "style_reference_joint_targets"
             and torch.is_tensor(value)
             and value.is_floating_point()
             and value.ndim > 0
